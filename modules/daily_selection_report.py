@@ -893,25 +893,37 @@ def run_block_selection(blocks: tuple[str, ...], trade_date: str, use_tq: bool =
     if use_tq and not tq_usable_for(trade_date, now or datetime.now()):
         note = "补算历史日期：通达信公式里的实时函数只反映当前行情，改用本地移植公式"
         use_tq = False
+    available = load_formulas()
     if use_tq:
         from modules import tdx_tq
 
         try:
+            # 通达信里没有同名公式、只有本地移植版的（如 2026-11-07 回测体检后加的「金砖修正」）单独走本地，
+            # 其余照旧用通达信引擎
+            in_tdx = {v for f in tdx_tq.list_formulas() for v in (f["code"], f["name"])}
+            local_only = tuple(n for n in blocks if formula_names.get(n, n) not in in_tdx and n in available)
             picks: dict[str, list[str]] = {}
             scanned = 0
             for name in blocks:
+                if name in local_only:
+                    continue
                 sel = tdx_tq.select(formula_names.get(name, name), trade_date)
                 if sel.scanned == 0:
                     raise tdx_tq.TqUnavailable(f"通达信数据里还没有 {trade_date} 的 K 线")
                 scanned = max(scanned, sel.scanned)
                 picks[name] = [c.split(".")[0] for c in tdx_tq.filter_universe(sel.picks, DEFAULT_BOARDS)]
-            return picks, "通达信", "", scanned, 0
         except tdx_tq.TqUnavailable as e:
             note = f"通达信引擎不可用，改用本地移植公式：{e}"
             logger.warning(note)
+        else:
+            if not local_only:
+                return picks, "通达信", "", scanned, 0
+            run = run_selection(names=local_only, trade_date=trade_date)
+            picks.update({name: run.picks.get(name, []) for name in local_only})
+            note = f"{'、'.join(local_only)}：通达信里没有这个公式，用本地移植版算"
+            return picks, "通达信", note, max(scanned, run.scanned), len(run.errors)
         finally:
             tdx_tq.close()
-    available = load_formulas()
     names = tuple(n for n in blocks if n in available)
     if not names:
         return {}, "本地移植", note, 0, 0
