@@ -4,7 +4,7 @@ from contextlib import closing
 import logging
 
 from ..core.kline import read_kline_rows
-from ..tdx_local_client import local_kline_rows
+from ..tdx_local_client import historical_kline_read, local_kline_rows, supplied_kline_read
 
 """
 技术指标数据层模块
@@ -624,7 +624,7 @@ def analyze_stock(ts_code: str, days: int = 100) -> IndicatorResult:
         return IndicatorResult(ts_code=ts_code, trade_date="")
 
     today = klines[-1]
-    cached = _load_indicator_cache(ts_code, today.trade_date)
+    cached = None if historical_kline_read() or supplied_kline_read() else _load_indicator_cache(ts_code, today.trade_date)
     if cached:
         return cached
 

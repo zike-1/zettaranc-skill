@@ -10,7 +10,7 @@
 - **被剔除的票**：报告里按技能规则剔除的那组，用来检验过滤规则本身有没有用。
 
 收益口径同「入选后表现」：入选日收盘到第 N 个交易日收盘，等比复权。同一个数据日期的报告
-只算一次（以后生成的为准）。只读本地通达信文件；随机基准按日期缓存在 ``data/forward/``。
+只计入交易日当天归档且通过校验的扫描。只读本地通达信文件；随机基准按日期缓存在 ``data/forward/``。
 """
 
 from __future__ import annotations
@@ -126,18 +126,9 @@ def verdict(stats: dict) -> str:
 
 
 def load_reports(data_dir: Path) -> list[dict]:
-    """data 目录里的每日报告，同一个数据日期只留最后生成的那份，按数据日期升序。"""
-    latest: dict[str, dict] = {}
-    for path in sorted(data_dir.glob("????-??-??.json")):
-        try:
-            report = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as e:
-            logger.warning("跳过读不了的报告 %s: %s", path, e)
-            continue
-        key = str(report.get("data_date") or "")
-        if key:
-            latest[key] = report
-    return [latest[k] for k in sorted(latest)]
+    from modules.daily_selection_report import load_history
+
+    return load_history(data_dir, before="")
 
 
 def universe_returns(
@@ -207,7 +198,7 @@ def forward_test(
             except OSError as e:
                 logger.warning("随机基准缓存写不进去 %s: %s", cache, e)
 
-        def items(entries: list[dict]) -> list[dict]:
+        def items(entries: Iterable[dict]) -> list[dict]:
             out = []
             for entry in entries:
                 code = str(entry.get("code", ""))
@@ -221,7 +212,7 @@ def forward_test(
             return out
 
         picks = items(report.get("picks", []))
-        dropped = items(report.get("dropped", []))
+        dropped = items(row for row in report.get("dropped", []) if row.get("as_of", day) == day)
         if any(p["returns"][str(HORIZONS[0])] is None for p in picks):
             pending += 1
         days.append({

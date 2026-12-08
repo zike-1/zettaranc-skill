@@ -92,6 +92,9 @@ class DiagnosisReport:
     # 止损/止盈建议
     stop_loss: float | None = None
     target_price: float | None = None
+    # P2：双硬止损线（结构低点×0.98 + 刀哥 -7%/-9.5%）与凯利/台费仓位上限
+    dual_stop: dict[str, Any] = field(default_factory=dict)
+    kelly_sizing: dict[str, Any] = field(default_factory=dict)
 
     # 综合建议
     recommendation: str = ""
@@ -158,6 +161,22 @@ def diagnose_stock(ts_code: str, days: int = 100) -> DiagnosisReport:
     # 止损/止盈
     stop_loss, target = _calc_stop_target(indicators, buy_signals, exit_signals)
 
+    # P2：双硬止损线 + 凯利/台费单股仓位上限
+    from .risk_sizing import compute_dual_stop_loss, compute_kelly_position_cap
+
+    cur_price = klines_daily[-1].close if klines_daily else 0
+    dual_stop = compute_dual_stop_loss(klines_daily, yellow_line=indicators.dg_yellow) if klines_daily else {}
+    stop_pct = abs(float(dual_stop.get("primary_stop_pct") or -7.0))
+    target_pct = (
+        max(8.0, (target / cur_price - 1.0) * 100.0)
+        if target and cur_price > 0 and target > cur_price
+        else 15.0
+    )
+    kelly_sizing = compute_kelly_position_cap(
+        stop_loss_pct=stop_pct,
+        target_gain_pct=target_pct,
+    )
+
     # 综合建议
     recommendation, risk_level = _make_recommendation(
         indicators, sell_score, exit_signals, buy_signals, kirin, centipede, bull_rope, sandglass
@@ -166,7 +185,7 @@ def diagnose_stock(ts_code: str, days: int = 100) -> DiagnosisReport:
     return DiagnosisReport(
         ts_code=ts_code,
         name=name,
-        price=klines_daily[-1].close if klines_daily else 0,
+        price=cur_price,
         price_position=price_position,
         trend_status=trend_status,
         kdj_j=indicators.j,
@@ -193,6 +212,8 @@ def diagnose_stock(ts_code: str, days: int = 100) -> DiagnosisReport:
         sandglass_is_perfect=sandglass.get("is_perfect", False),
         stop_loss=stop_loss,
         target_price=target,
+        dual_stop=dual_stop,
+        kelly_sizing=kelly_sizing,
         recommendation=recommendation,
         risk_level=risk_level,
     )
@@ -364,6 +385,14 @@ def format_report(report: DiagnosisReport) -> str:
 
     if report.stop_loss:
         lines.append(f"建议止损: {report.stop_loss:.2f}")
+    if report.dual_stop:
+        ds = report.dual_stop
+        lines.append(
+            f"双硬止损: 结构 {ds['structure_stop']:.2f}({ds['key_bar_kind']}低点×0.98) | "
+            f"-7%减半 {ds['hard_stop_half']:.2f} | -9.5%清仓 {ds['hard_stop_clear']:.2f}"
+        )
+    if report.kelly_sizing and report.kelly_sizing.get("summary"):
+        lines.append(f"仓位上限: {report.kelly_sizing['summary']}")
     if report.target_price:
         lines.append(f"建议止盈: {report.target_price:.2f}")
     lines.append("")

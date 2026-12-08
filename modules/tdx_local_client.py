@@ -32,6 +32,8 @@ import os
 import re
 import struct
 import warnings
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -92,6 +94,37 @@ _TNF_NAME_OFFSET = 31
 _GBBQ_DIVIDEND_CATEGORY = 1  # 除权除息
 _GBBQ_SHARE_CATEGORIES = (2, 3, 5, 6, 7, 8, 9, 10, 11, 12)  # 流通股本会变的记录：送配上市、解禁、增发等
 _MARKET_INDEX = "000001.SH"  # 用上证指数的最新日期代表本地行情的最新交易日
+
+_review_day = ContextVar("tdx_review_day", default="")
+_supplied_series: ContextVar[tuple[str, list[dict]] | None] = ContextVar("supplied_kline_series", default=None)
+
+
+@contextmanager
+def kline_snapshot(day: str):
+    """历史复核内的逐层指标读取共享一个截止日，复权也只用当时已生效的事件。"""
+    token = _review_day.set(day)
+    try:
+        yield
+    finally:
+        _review_day.reset(token)
+
+
+def historical_kline_read() -> bool:
+    return bool(_review_day.get())
+
+
+@contextmanager
+def supplied_kline_snapshot(ts_code: str, rows: list[dict]):
+    """诊断的全部日线读取共享调用方提供的完整序列，离开诊断即失效。"""
+    token = _supplied_series.set((to_symbol(ts_code), rows))
+    try:
+        yield
+    finally:
+        _supplied_series.reset(token)
+
+
+def supplied_kline_read() -> bool:
+    return _supplied_series.get() is not None
 
 
 def configured_root() -> Path | None:
@@ -452,6 +485,9 @@ class TdxLocalClient:
     def raw_series(self, ts_code: str) -> dict[str, np.ndarray] | None:
         """未复权 K 线，自然单位（价格元、成交量股、成交额元），ETF 已按自己的口径解码。"""
         bars = self.read_raw_bars(ts_code)
+        cutoff = _review_day.get()
+        if bars is not None and cutoff:
+            bars = bars[:np.searchsorted(bars["date"], int(cutoff), side="right")]
         if bars is None or not len(bars):
             return None
         symbol = to_symbol(ts_code)
@@ -492,11 +528,22 @@ class TdxLocalClient:
         volume_shares = series["volume_shares"]
         amount_yuan = series["amount_yuan"]
         extra = _today_overlay.get(to_symbol(ts_code))
-        if extra is not None and int(extra["trade_date"]) > dates[-1]:
-            dates = np.append(dates, int(extra["trade_date"]))
-            raw = {f: np.append(v, extra[f]) for f, v in raw.items()}
-            volume_shares = np.append(volume_shares, extra["volume_shares"])
-            amount_yuan = np.append(amount_yuan, extra["amount_yuan"])
+        cutoff = _review_day.get()
+        if extra is not None:
+            if isinstance(extra, list):
+                extra_bars = [
+                    b for b in extra
+                    if int(b["trade_date"]) > dates[-1] and (not cutoff or b["trade_date"] <= cutoff)
+                ]
+            elif (not cutoff or extra["trade_date"] == cutoff) and int(extra["trade_date"]) > dates[-1]:
+                extra_bars = [extra]
+            else:
+                extra_bars = []
+            if extra_bars:
+                dates = np.append(dates, [int(b["trade_date"]) for b in extra_bars])
+                raw = {f: np.append(v, [b[f] for b in extra_bars]) for f, v in raw.items()}
+                volume_shares = np.append(volume_shares, [b["volume_shares"] for b in extra_bars])
+                amount_yuan = np.append(amount_yuan, [b["amount_yuan"] for b in extra_bars])
         if basis == "raw" or is_hk(to_symbol(ts_code)):
             # 港股没有除权记录、一律不复权：不去读 A 股的 gbbq（它缺失或损坏时港股也不该跟着失败）
             prices = raw
@@ -530,7 +577,10 @@ class TdxLocalClient:
             }
             for i in range(len(dates))
         ]
-        shares = None if is_hk(to_symbol(ts_code)) else float_shares_on(dates, self._float_events(ts_code))
+        floats = None if is_hk(to_symbol(ts_code)) else self._float_events(ts_code)
+        if cutoff and floats is not None:
+            floats = floats[floats[:, 0] <= int(cutoff)]
+        shares = float_shares_on(dates, floats)
         if shares is not None:
             # 手 / 万股 正好是百分比：手 × 100 股 ÷ (万股 × 10000 股) × 100%
             turnover = vols / shares
@@ -574,8 +624,9 @@ class TdxLocalClient:
 
     def latest_trade_date(self) -> str | None:
         """本地行情的最新交易日（取上证指数最后一根）。"""
-        bars = self.read_raw_bars(_MARKET_INDEX)
-        return str(int(bars["date"][-1])) if bars is not None and len(bars) else None
+        days = self.trade_dates()
+        cutoff = _review_day.get()
+        return next((d for d in reversed(days) if not cutoff or d <= cutoff), None)
 
     def trade_dates(self) -> list[str]:
         """本地交易日序列（取上证指数的 K 线日期）。"""
@@ -680,7 +731,13 @@ class TdxLocalClient:
         path = self._day_path(symbol)
         with path.open("rb") as f:
             f.seek(-_DAY_DTYPE.itemsize, os.SEEK_END)
-            return str(struct.unpack("<I", f.read(4))[0])
+            last = str(struct.unpack("<I", f.read(4))[0])
+        cutoff = _review_day.get()
+        if cutoff and last > cutoff:
+            bars = self.read_raw_bars(to_ts_code(symbol))
+            i = np.searchsorted(bars["date"], int(cutoff), side="right") if bars is not None else 0
+            return str(int(bars["date"][i - 1])) if i else ""
+        return last
 
     def get_stock_list(self, exchange: str | None = None) -> list[dict]:
         """本地所有 A 股个股（含停牌和已无新行情的文件，由 ``last_date`` 区分）。"""
@@ -734,13 +791,13 @@ def is_st_name(name: str) -> bool:
     return "ST" in name or name.endswith("退") or name.startswith("退市")
 
 
-# 本地还没下载的当天 K 线（未复权，价格单位元、量单位股、额单位元），由调用方用实时行情填入。
+# 本地还没下载的当天或近期多日 K 线（未复权，价格单位元、量单位股、额单位元），由调用方填入单根 dict 或升序 list[dict]。
 # 只在比本地最后一根更新时才拼上；进程内有效，用完调 clear_today_overlay。
-_today_overlay: dict[str, dict] = {}
+_today_overlay: dict[str, dict | list[dict]] = {}
 
 
-def set_today_overlay(bars: dict[str, dict]) -> None:
-    """登记当天 K 线：``{代码: {trade_date, open, high, low, close, volume_shares, amount_yuan}}``，
+def set_today_overlay(bars: dict[str, dict | list[dict]]) -> None:
+    """登记当天或多日补齐 K 线：``{代码: bar_dict | [bar_dict, ...]}``，
     代码写 600795 或 600795.SH 都行。"""
     _today_overlay.clear()
     _today_overlay.update({to_symbol(code): bar for code, bar in bars.items()})
@@ -772,9 +829,22 @@ def local_kline_rows(
     end_date: str | None = None,
     basis: str = "display",
 ) -> list[dict] | None:
-    """配置了通达信目录时返回本地 K 线；未配置返回 None，由调用方走原路径。"""
+    """优先返回当前诊断的外部序列；否则读取本地通达信，未配置时返回 None。"""
+    supplied = _supplied_series.get()
+    if supplied is not None:
+        symbol, rows = supplied
+        if to_symbol(ts_code) != symbol or historical_kline_read() or basis != "display":
+            raise ValueError("输入的日线仅能用于当前标的的图表价格口径")
+        if start_date:
+            rows = [r for r in rows if r["trade_date"] >= start_date]
+        if end_date:
+            rows = [r for r in rows if r["trade_date"] <= end_date]
+        limit = resolve_kline_limit(days, start_date)
+        return rows[-limit:] if limit else rows
     root = configured_root()
     if root is None:
+        if historical_kline_read():
+            raise ValueError("历史复核需要配置本地通达信日线")
         return None
     return TdxLocalClient(root).get_kline_dicts(
         ts_code, days=days, start_date=start_date, end_date=end_date, basis=basis
@@ -782,11 +852,10 @@ def local_kline_rows(
 
 
 def local_stock_name(ts_code: str) -> str | None:
-    """配置了通达信目录时返回简称；未配置返回 None。"""
+    """读取通达信简称；外部序列诊断缺简称时展示代码。"""
     root = configured_root()
-    if root is None:
-        return None
-    return TdxLocalClient(root).stock_name(ts_code) or None
+    name = TdxLocalClient(root).stock_name(ts_code) if root is not None else ""
+    return name or (ts_code if supplied_kline_read() else None)
 
 
 __all__ = [

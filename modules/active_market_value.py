@@ -349,6 +349,190 @@ def next_day_triggers(state: MarketState) -> dict[str, float | None]:
     }
 
 
+def _sma_list(values: list[float], n: int) -> list[float | None]:
+    """简单移动平均 MA(x, n)，不足 n 根返回 None。"""
+    out: list[float | None] = [None] * len(values)
+    if n <= 0 or len(values) < n:
+        return out
+    running = sum(values[:n])
+    out[n - 1] = running / n
+    for i in range(n, len(values)):
+        running += values[i] - values[i - n]
+        out[i] = running / n
+    return out
+
+
+def _ema_list(values: list[float], n: int) -> list[float | None]:
+    """通达信口径 EMA(x, n)：Y = (2*X + (N-1)*Y') / (N+1)。"""
+    if not values or n <= 0:
+        return []
+    out: list[float | None] = []
+    y = values[0]
+    out.append(y)
+    den = n + 1.0
+    for v in values[1:]:
+        y = (2.0 * v + (n - 1.0) * y) / den
+        out.append(y)
+    return out
+
+
+def _amv_line_position(close: float, white: float | None, yellow: float | None) -> str:
+    """0AMV 相对自身黄白双线的位置。"""
+    if white is None or yellow is None or min(close, white, yellow) <= 0:
+        return "数据不足"
+    if close >= max(white, yellow):
+        return "白线上方" if white >= yellow else "双线上方（白在黄下）"
+    if close >= min(white, yellow):
+        return "白黄之间" if white >= yellow else "白线上方、黄线下方"
+    return "跌破黄线" if white >= yellow else "双线下方"
+
+
+def amv_series_metrics(points: list[ActiveMarketValuePoint]) -> list[dict]:
+    """逐日计算 0AMV 的 MA10、自身黄白双线与上影线指标（用于 K 线叠加与闸门评估）。"""
+    if not points:
+        return []
+    closes = [p.close for p in points]
+    ma10 = _sma_list(closes, 10)
+    ema10 = _ema_list(closes, 10)
+    white = _ema_list([v for v in ema10 if v is not None], 10) if ema10 else [None] * len(closes)
+    ma14 = _sma_list(closes, 14)
+    ma28 = _sma_list(closes, 28)
+    ma57 = _sma_list(closes, 57)
+    ma114 = _sma_list(closes, 114)
+
+    metrics: list[dict] = []
+    for i, p in enumerate(points):
+        y_parts = (ma14[i], ma28[i], ma57[i], ma114[i])
+        yellow_val = sum(y_parts) / 4.0 if all(v is not None for v in y_parts) else None
+        full_range = p.high - p.low
+        upper_shadow = max(0.0, p.high - max(p.open, p.close))
+        prev_close = points[i - 1].close if i > 0 else p.open
+        shadow_ratio = (upper_shadow / full_range) if full_range > 0 else 0.0
+        shadow_pct = (upper_shadow / prev_close * 100.0) if prev_close > 0 else 0.0
+        shadow_warn = bool(full_range > 0 and shadow_ratio >= 0.45 and shadow_pct >= 1.5)
+        metrics.append(
+            {
+                "date": p.date,
+                "ma10": round(ma10[i], 2) if ma10[i] is not None else None,
+                "white": round(white[i], 2) if white[i] is not None else None,
+                "yellow": round(yellow_val, 2) if yellow_val is not None else None,
+                "upper_shadow_ratio": round(shadow_ratio, 4),
+                "upper_shadow_pct": round(shadow_pct, 2),
+                "upper_shadow_warning": shadow_warn,
+            }
+        )
+    return metrics
+
+
+def _count_recent_fakeouts(states: list[MarketState], window: int = 20, max_bull_days: int = 3) -> int:
+    """统计最近 window 个交易日内，持续不超过 max_bull_days 天即转空的短命 BULL 次数。"""
+    if len(states) < 2:
+        return 0
+    recent = states[-window:]
+    fakeouts = 0
+    bull_run = 0
+    for s in recent:
+        if s.state == "BULL":
+            bull_run += 1
+        elif s.state == "BEAR":
+            if 0 < bull_run <= max_bull_days:
+                fakeouts += 1
+            bull_run = 0
+        else:
+            bull_run = 0
+    return fakeouts
+
+
+def amv_technical_snapshot(
+    points: list[ActiveMarketValuePoint],
+    states: list[MarketState] | None = None,
+) -> dict | None:
+    """计算最新一日 0AMV 的完整择时技术快照（MA10、黄白双线、上影预警、多头天数与硬闸门等级）。"""
+    if not points:
+        return None
+    states = states if states is not None else market_states(points)
+    if not states:
+        return None
+    metrics = amv_series_metrics(points)
+    last_point = points[-1]
+    last_state = states[-1]
+    last_m = metrics[-1]
+
+    days_in_state = sum(1 for s in states if s.since == last_state.since and s.state == last_state.state)
+    bull_days = days_in_state if last_state.state == "BULL" else 0
+
+    # 本轮状态自翻转前一日收盘起的累计涨跌幅
+    state_start_idx = next((i for i, s in enumerate(states) if s.date == last_state.since), 0)
+    base_idx = max(0, state_start_idx - 1)
+    base_close = points[base_idx].close
+    state_cum_pct = round((last_point.close / base_close - 1.0) * 100.0, 2) if base_close > 0 else 0.0
+
+    ma10 = last_m["ma10"]
+    white = last_m["white"]
+    yellow = last_m["yellow"]
+    above_ma10 = bool(ma10 is not None and last_point.close >= ma10)
+    dist_ma10_pct = round((last_point.close / ma10 - 1.0) * 100.0, 2) if ma10 and ma10 > 0 else None
+    above_white = bool(white is not None and last_point.close >= white)
+    above_yellow = bool(yellow is not None and last_point.close >= yellow)
+    white_above_yellow = bool(white is not None and yellow is not None and white >= yellow)
+    line_pos = _amv_line_position(last_point.close, white, yellow)
+    shadow_warn = bool(last_m["upper_shadow_warning"])
+    fakeouts_20d = _count_recent_fakeouts(states, window=20)
+
+    warnings: list[str] = []
+    if shadow_warn:
+        if last_state.state == "BULL":
+            warnings.append(
+                f"长上影衰减预警（上影占振幅 {last_m['upper_shadow_ratio'] * 100:.0f}%，回吐 {last_m['upper_shadow_pct']:.1f}%），谨防多头转折"
+            )
+        else:
+            warnings.append(
+                f"长上影受阻预警（上影占振幅 {last_m['upper_shadow_ratio'] * 100:.0f}%，回吐 {last_m['upper_shadow_pct']:.1f}%），上方抛压仍重"
+            )
+    if last_state.state == "BULL" and ma10 is not None and not above_ma10:
+        warnings.append(f"多头但仍处 0AMV MA10（{ma10:,.0f}）下方（{dist_ma10_pct:+.2f}%），警惕弱反抽/假多头")
+    if last_state.state == "BULL" and fakeouts_20d >= 2:
+        warnings.append(f"近20日已出现 {fakeouts_20d} 次短命多头假突破，控仓防反复")
+
+    if last_state.state == "BEAR":
+        gate_level = "CLOSED"
+        gate_hint = "空头区间硬闸门关闭：停止自动推送今日选股，仅做持仓防守与减仓"
+    elif last_state.state == "BULL":
+        if (ma10 is not None and not above_ma10) or shadow_warn:
+            gate_level = "CAUTION"
+            gate_hint = "多头但触发 MA10/上影线预警：可小仓试错，警惕假多头回踩"
+        else:
+            gate_level = "OPEN"
+            gate_hint = f"多头第 {bull_days} 天且站稳 MA10：闸门开放，按 B1/板块主线节奏执行"
+    else:
+        gate_level = "WAIT"
+        gate_hint = "活跃市值状态未知，观望为主"
+
+    return {
+        "close": round(last_point.close, 2),
+        "ma10": ma10,
+        "above_ma10": above_ma10,
+        "dist_ma10_pct": dist_ma10_pct,
+        "white": white,
+        "yellow": yellow,
+        "above_white": above_white,
+        "above_yellow": above_yellow,
+        "white_above_yellow": white_above_yellow,
+        "line_position": line_pos,
+        "upper_shadow_ratio": last_m["upper_shadow_ratio"],
+        "upper_shadow_pct": last_m["upper_shadow_pct"],
+        "upper_shadow_warning": shadow_warn,
+        "days_in_state": days_in_state,
+        "bull_days": bull_days,
+        "state_cum_pct": state_cum_pct,
+        "recent_fakeouts_20d": fakeouts_20d,
+        "gate_level": gate_level,
+        "gate_hint": gate_hint,
+        "warnings": warnings,
+        "series_metrics": metrics,
+    }
+
+
 def current_market_state() -> MarketState | None:
     """最新的多空状态；没有活跃市值数据时返回 None。"""
     try:

@@ -41,6 +41,14 @@ def _write_tnf(path, rows):
             f.write(record)
 
 
+def test_review_snapshot_excludes_future_candles_and_ex_dates(tdx_root):
+    with tdx.kline_snapshot("20260103"):
+        rows = tdx.local_kline_rows("600519", days=2)
+        assert [r["trade_date"] for r in rows] == ["20260102", "20260103"]
+        assert rows[-1]["close"] == pytest.approx(10.2, abs=.011)
+    assert tdx.local_kline_rows("600519", days=1)[0]["trade_date"] == "20260105"
+
+
 @pytest.fixture
 def tdx_root(tmp_path, monkeypatch):
     root = tmp_path / "tdx"
@@ -191,6 +199,26 @@ def test_today_overlay_appends_newer_bar_in_local_units(tdx_root):
     finally:
         tdx.clear_today_overlay()
     assert client.get_kline_dicts("600519.SH", days=0)[-1]["trade_date"] == "20260105"
+
+
+def test_today_overlay_accepts_multiday_list_and_respects_snapshot_cutoff(tdx_root):
+    """多日缺口补齐传入升序 list[dict] 时逐根追加，且 kline_snapshot 按截止日截断"""
+    client = TdxLocalClient(tdx_root)
+    tail = [
+        {"trade_date": "20260106", "open": 10.4, "high": 10.6, "low": 10.3, "close": 10.5,
+         "volume_shares": 100_000.0, "amount_yuan": 1_050_000.0},
+        {"trade_date": "20260107", "open": 10.5, "high": 10.9, "low": 10.4, "close": 10.8,
+         "volume_shares": 200_000.0, "amount_yuan": 2_160_000.0},
+    ]
+    tdx.set_today_overlay({"600519": tail})
+    try:
+        rows = client.get_kline_dicts("600519.SH", days=0)
+        assert [r["trade_date"] for r in rows][-3:] == ["20260105", "20260106", "20260107"]
+        with tdx.kline_snapshot("20260106"):
+            snap = client.get_kline_dicts("600519.SH", days=0)
+            assert [r["trade_date"] for r in snap][-2:] == ["20260105", "20260106"]
+    finally:
+        tdx.clear_today_overlay()
 
 
 def test_days_and_date_range(tdx_root):

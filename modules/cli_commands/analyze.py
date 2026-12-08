@@ -158,6 +158,8 @@ def cmd_analyze(args) -> None:
                 "is_centipede": getattr(diagnosis, "is_centipede", False),
                 "risk_level": getattr(diagnosis, "risk_level", ""),
                 "recommendation": getattr(diagnosis, "recommendation", ""),
+                "dual_stop": getattr(diagnosis, "dual_stop", {}),
+                "kelly_sizing": getattr(diagnosis, "kelly_sizing", {}),
             },
             "score": {
                 "total": score.score,

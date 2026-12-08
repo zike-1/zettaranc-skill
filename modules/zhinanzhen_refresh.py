@@ -180,7 +180,7 @@ class _PROCESS_INFORMATION(ctypes.Structure):
                 ("dwThreadId", wintypes.DWORD)]
 
 
-def _launch(exe: Path) -> int:
+def _launch(exe: Path, *, background_only: bool = False) -> int:
     """打开指南针，返回进程号。优先放到隐藏桌面上（不弹到前台）；建不了就在用户桌面上打开。"""
     global _desktop
     _desktop = None
@@ -203,6 +203,8 @@ def _launch(exe: Path) -> int:
             logger.warning("建不了隐藏桌面（错误 %s），指南针改在前台打开", ctypes.get_last_error())
         except (OSError, AttributeError) as e:
             logger.warning("建不了隐藏桌面（%s），指南针改在前台打开", e)
+    if background_only:
+        raise OSError("无法在隐藏桌面更新活跃市值")
     return subprocess.Popen([str(exe)], cwd=str(exe.parent)).pid
 
 
@@ -370,7 +372,7 @@ def _read_after_exit(after: str, target: str, tries: int = 10) -> str:
 
 
 def refresh_amv(target: str, wait_seconds: int = 180, exe: Path | None = None,
-                page_wait: int = AMV_PAGE_WAIT, retry_wait: int = AMV_RETRY_WAIT) -> RefreshResult:
+                page_wait: int = AMV_PAGE_WAIT, retry_wait: int = AMV_RETRY_WAIT, *, background_only: bool = False) -> RefreshResult:
     """target：期望活跃市值更新到的日期（YYYY-MM-DD），通常是当天。
 
     由本脚本打开指南针时（2026-11-05 改）：启动 → 输入 0AMV → 等 ``page_wait`` 秒 → 正常退出 → 读文件。
@@ -401,7 +403,13 @@ def refresh_amv(target: str, wait_seconds: int = 180, exe: Path | None = None,
     rounds = 0
     for wait in (page_wait, retry_wait):
         rounds += 1
-        pid = _launch(exe)
+        if background_only:
+            try:
+                pid = _launch(exe, background_only=True)
+            except OSError as exc:
+                return RefreshResult(target, before, after, False, False, int(time.time() - start), str(exc))
+        else:
+            pid = _launch(exe)
         try:
             time.sleep(STARTUP_SETTLE)
             opened = open_amv_page(pid)

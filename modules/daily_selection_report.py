@@ -1,4 +1,4 @@
-"""每日选股报告：只给技能的判断结论，不铺数据。
+﻿"""每日选股报告：只给技能的判断结论，不铺数据。
 
 先 ``collect_report`` 收集成一份 dict（同时存 JSON，供历史表现跟踪和工作台同步），
 再由 ``modules.daily_report_html`` 渲染成 HTML。内容：
@@ -7,7 +7,7 @@
 2. 持仓：DSH「持仓」分组。加仓 = 今日 B1（连续几天），另列放飞和卖出信号；
 3. 今日选股：本地跑移植的通达信选股公式（modules.tdx_formulas，沪深主板），按技能的卖出信号等
    条件过滤，每只只给买入理由；通达信自己的一键选股结果文件只用来对照；
-4. 红利组：通达信行业 电力(T0102) / 银行(T1001) / 保险(T1003)，只列今日 B1；
+4. 红利组：通达信行业 电力(T0102) / 银行(T1001) / 保险(T1003)，只列今日 B1 且白线高于黄线的个股；
 5. 历史入选表现：之前入选的票 5 / 10 个交易日后的涨跌，对比上证指数。
 
 本地通达信还没下载当天数据时，用实时行情补当天一根：通达信 TQ 优先，其次腾讯 / 同花顺 / 东财（见 ``prepare_today_overlay``）。
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import statistics
@@ -338,6 +339,8 @@ def quote_to_bar(quote: dict, local_close: float, local_date: str) -> tuple[dict
         return None, "行情没有时间"
     if when <= local_date:
         return None, ""  # 本地已有当天
+    if quote.get("volume_lots") == 0:
+        return None, "停牌或无成交"
     # 只补紧挨着本地最后一根的那一天：中间缺了交易日硬接上去，均线和「近 5 日」信号都会算错。
     # 没有节假日表，按工作日数：节后第一天本地还没下载时也会跳过，报告里写明原因，宁缺勿错。
     from modules.tdx_local_client import business_days_behind
@@ -360,25 +363,502 @@ def quote_to_bar(quote: dict, local_close: float, local_date: str) -> tuple[dict
     }, ""
 
 
-def prepare_today_overlay(codes: list[str], now: datetime | None = None) -> OverlayResult:
-    """收盘后本地缺当天 K 线时，用实时行情补一根（登记到 tdx_local_client，进程内有效）。"""
-    from modules.tdx_local_client import TdxLocalClient, configured_root, set_today_overlay
+MAX_MULTIDAY_GAP = 15
+_TENCENT_KLINE_HOSTS = ("https://web.ifzq.gtimg.cn", "https://ifzq.gtimg.cn")
+
+
+def _probe_pytdx_host(timeout: float = 1.5) -> tuple[str, int] | None:
+    """并发探测可用的通达信公开行情主站，最快连通者胜出；全部不通返回 None。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import socket
+
+    try:
+        from pytdx.config.hosts import hq_hosts
+    except ImportError:
+        return None
+    candidates = [(ip, int(port)) for _, ip, port in hq_hosts[:16]]
+    if not candidates:
+        return None
+
+    def try_one(addr: tuple[str, int]) -> tuple[str, int] | None:
+        try:
+            with socket.create_connection(addr, timeout=timeout):
+                return addr
+        except OSError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+        futures = [pool.submit(try_one, c) for c in candidates]
+        for fut in as_completed(futures):
+            hit = fut.result()
+            if hit is not None:
+                return hit
+    return None
+
+
+def recent_index_trade_dates(count: int = 25) -> list[str]:
+    """拉取上证指数最近若干根日线日期（YYYYMMDD），供本地通达信滞后时核定最近已收盘交易日。"""
+    import urllib.request
+
+    host = _probe_pytdx_host()
+    if host is not None:
+        try:
+            from pytdx.hq import TdxHq_API
+
+            api = TdxHq_API(raise_exception=False)
+            if api.connect(host[0], host[1], time_out=3):
+                try:
+                    bars = api.get_index_bars(9, 1, "000001", 0, count) or []
+                    days = sorted({f"{int(b['year']):04d}{int(b['month']):02d}{int(b['day']):02d}" for b in bars if b.get("vol", 0) > 0})
+                    if days:
+                        return days
+                finally:
+                    api.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    for base in _TENCENT_KLINE_HOSTS:
+        try:
+            url = f"{base}/appstock/app/fqkline/get?param=sh000001,day,,,{count},"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "ignore"))
+            rows = ((payload.get("data") or {}).get("sh000001") or {}).get("day") or []
+            days = sorted({str(r[0]).replace("-", "")[:8] for r in rows if isinstance(r, list) and r})
+            if days:
+                return [d for d in days if len(d) == 8 and d.isdigit()]
+        except Exception:  # noqa: BLE001
+            continue
+    return []
+
+
+def _fetch_index_tail_bars(local_close: float, local_date: str, limit_day: str, count: int = 25) -> list[dict]:
+    """补齐上证指数 000001.SH 缺失的未复权日线（供入选后表现对比基准使用）。"""
+    import urllib.request
+
+    host = _probe_pytdx_host()
+    if host is not None:
+        try:
+            from pytdx.hq import TdxHq_API
+
+            api = TdxHq_API(raise_exception=False)
+            if api.connect(host[0], host[1], time_out=3):
+                try:
+                    bars = api.get_index_bars(9, 1, "000001", 0, count) or []
+                    parsed = [
+                        {
+                            "trade_date": f"{int(b['year']):04d}{int(b['month']):02d}{int(b['day']):02d}",
+                            "open": float(b["open"]),
+                            "high": float(b["high"]),
+                            "low": float(b["low"]),
+                            "close": float(b["close"]),
+                            "volume_shares": float(b["vol"]) * 100.0,
+                            "amount_yuan": float(b["amount"]),
+                        }
+                        for b in bars
+                        if float(b.get("close", 0)) > 0
+                    ]
+                    overlap = next((b for b in parsed if b["trade_date"] == local_date), None)
+                    if overlap is not None and abs(overlap["close"] - local_close) <= max(0.05, local_close * 0.001):
+                        tail = [b for b in parsed if local_date < b["trade_date"] <= limit_day]
+                        if tail:
+                            return tail
+                finally:
+                    api.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    for base in _TENCENT_KLINE_HOSTS:
+        try:
+            url = f"{base}/appstock/app/fqkline/get?param=sh000001,day,,,{count},"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                payload = json.loads(resp.read().decode("utf-8", "ignore"))
+            rows = ((payload.get("data") or {}).get("sh000001") or {}).get("day") or []
+            parsed = [
+                {
+                    "trade_date": str(r[0]).replace("-", "")[:8],
+                    "open": float(r[1]),
+                    "close": float(r[2]),
+                    "high": float(r[3]),
+                    "low": float(r[4]),
+                    "volume_shares": float(r[5]) * 100.0,
+                    "amount_yuan": float(r[2]) * float(r[5]) * 100.0,
+                }
+                for r in rows
+                if isinstance(r, list) and len(r) >= 6 and float(r[2]) > 0
+            ]
+            overlap = next((b for b in parsed if b["trade_date"] == local_date), None)
+            if overlap is not None and abs(overlap["close"] - local_close) <= max(0.05, local_close * 0.001):
+                tail = [b for b in parsed if local_date < b["trade_date"] <= limit_day]
+                if tail:
+                    return tail
+        except Exception:  # noqa: BLE001
+            continue
+    return []
+
+
+def _fetch_tq_multiday(
+    pending: dict[str, tuple[float, str]], count: int, limit_day: str, closing_day: str
+) -> tuple[dict[str, list[dict]], dict[str, str], str]:
+    """优先用运行中的通达信 TQ 批量补多日日线（同时校验前复权重合位，自动排除缺口内除权票）。"""
+    from modules import tdx_tq
+    from modules.tdx_local_client import to_symbol, to_ts_code
+
+    filled: dict[str, list[dict]] = {}
+    reasons: dict[str, str] = {}
+    codes = list(pending)
+    if not codes:
+        return filled, reasons, ""
+    try:
+        for start in range(0, len(codes), QUOTE_BATCH):
+            batch = codes[start : start + QUOTE_BATCH]
+            wanted = {to_ts_code(to_symbol(c)): c for c in batch}
+            with tdx_tq._lock:
+                tq = tdx_tq._client()
+                import contextlib
+                import sys
+
+                with contextlib.redirect_stdout(sys.stderr):
+                    raw = tq.get_market_data(
+                        field_list=["Open", "High", "Low", "Close", "Volume", "Amount"],
+                        stock_list=list(wanted),
+                        period="1d",
+                        count=count,
+                        dividend_type="none",
+                    )
+                    front = tq.get_market_data(
+                        field_list=["Close"],
+                        stock_list=list(wanted),
+                        period="1d",
+                        count=count,
+                        dividend_type="front",
+                    )
+            if not isinstance(raw, dict) or "Close" not in raw:
+                raise OSError("TQ 未返回多日日线")
+            closes = raw["Close"]
+            for ts_code, code in wanted.items():
+                if ts_code not in closes.columns:
+                    continue
+                local_close, local_date = pending[code]
+                col = closes[ts_code].dropna()
+                if col.empty:
+                    continue
+                idx_dates = [
+                    idx.strftime("%Y%m%d") if hasattr(idx, "strftime") else str(idx).replace("-", "")[:8]
+                    for idx in col.index
+                ]
+                if local_date not in idx_dates:
+                    continue
+                pos = idx_dates.index(local_date)
+                raw_overlap = float(col.iloc[pos])
+                try:
+                    front_col = front["Close"][ts_code].dropna()
+                    front_dates = [
+                        idx.strftime("%Y%m%d") if hasattr(idx, "strftime") else str(idx).replace("-", "")[:8]
+                        for idx in front_col.index
+                    ]
+                    front_overlap = float(front_col.iloc[front_dates.index(local_date)])
+                except (KeyError, ValueError, IndexError, TypeError):
+                    continue
+                if abs(front_overlap - raw_overlap) > 1e-4 or abs(raw_overlap - local_close) > 0.011:
+                    reasons[code] = f"缺口期间存在除权或昨收不符（本地 {local_date} 收 {local_close}）"
+                    continue
+                bars_list: list[dict] = []
+                for k in range(pos + 1, len(idx_dates)):
+                    d = idx_dates[k]
+                    if d > limit_day:
+                        continue
+                    vol_sh = float(raw["Volume"][ts_code].iloc[k])
+                    close_px = float(raw["Close"][ts_code].iloc[k])
+                    if close_px <= 0 or vol_sh <= 0:
+                        continue
+                    bars_list.append({
+                        "trade_date": d,
+                        "open": float(raw["Open"][ts_code].iloc[k]),
+                        "high": float(raw["High"][ts_code].iloc[k]),
+                        "low": float(raw["Low"][ts_code].iloc[k]),
+                        "close": close_px,
+                        "volume_shares": vol_sh,
+                        "amount_yuan": float(raw["Amount"][ts_code].iloc[k]) * 10000.0,
+                    })
+                if closing_day and (not bars_list or bars_list[-1]["trade_date"] != closing_day):
+                    reasons[code] = "停牌或无成交"
+                    continue
+                if bars_list:
+                    filled[code] = bars_list
+    except Exception as e:  # noqa: BLE001
+        return filled, reasons, f"通达信多日日线：{e}"
+    finally:
+        tdx_tq.close()
+    return filled, reasons, ""
+
+
+def _fetch_pytdx_multiday(
+    pending: dict[str, tuple[float, str]], count: int, limit_day: str, closing_day: str
+) -> tuple[dict[str, list[dict]], dict[str, str], str]:
+    """通达信客户端未启动时，经 pytdx 直连公开行情主站并发拉取缺失的多日未复权日线。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from modules.tdx_local_client import to_symbol
+
+    filled: dict[str, list[dict]] = {}
+    reasons: dict[str, str] = {}
+    if not pending:
+        return filled, reasons, ""
+    host = _probe_pytdx_host()
+    if host is None:
+        return filled, reasons, "pytdx 无法连通公开行情主站"
+    try:
+        from pytdx.hq import TdxHq_API
+    except ImportError as e:
+        return filled, reasons, f"pytdx 不可用：{e}"
+
+    items = [c for c in pending if to_symbol(c)[:2] in ("sh", "sz")]
+    if not items:
+        return filled, reasons, ""
+    workers = min(6, max(1, (len(items) + 199) // 200))
+    chunks = [items[i::workers] for i in range(workers)]
+
+    def run_chunk(chunk: list[str]) -> tuple[dict[str, list[dict]], dict[str, str], str]:
+        local_filled: dict[str, list[dict]] = {}
+        local_reasons: dict[str, str] = {}
+        api = TdxHq_API(raise_exception=False)
+        if not api.connect(host[0], host[1], time_out=4):
+            return local_filled, local_reasons, f"连接 {host[0]}:{host[1]} 失败"
+        try:
+            for code in chunk:
+                sym = to_symbol(code)
+                market = 1 if sym[:2] == "sh" else 0
+                code6 = sym[2:]
+                local_close, local_date = pending[code]
+                raw_bars = api.get_security_bars(9, market, code6, 0, count)
+                if not raw_bars:
+                    continue
+                parsed = []
+                for b in raw_bars:
+                    d = f"{int(b['year']):04d}{int(b['month']):02d}{int(b['day']):02d}"
+                    c_px = float(b.get("close", 0))
+                    v_lots = float(b.get("vol", 0))
+                    if c_px <= 0:
+                        continue
+                    parsed.append({
+                        "trade_date": d,
+                        "open": float(b["open"]),
+                        "high": float(b["high"]),
+                        "low": float(b["low"]),
+                        "close": c_px,
+                        "volume_shares": v_lots * 100.0,
+                        "amount_yuan": float(b.get("amount", 0.0)),
+                    })
+                overlap_idx = next((i for i, b in enumerate(parsed) if b["trade_date"] == local_date), None)
+                if overlap_idx is None:
+                    continue
+                if abs(parsed[overlap_idx]["close"] - local_close) > 0.011:
+                    local_reasons[code] = f"重合日 {local_date} 收盘 {parsed[overlap_idx]['close']} 与本地 {local_close} 不符"
+                    continue
+                tail = [
+                    b for b in parsed[overlap_idx + 1 :]
+                    if b["trade_date"] <= limit_day and b["volume_shares"] > 0
+                ]
+                if not tail:
+                    local_reasons[code] = "停牌或无成交"
+                    continue
+                # 若缺口内出现开盘低于前收，顺带查一次 xdxr 排除缺口内除权除息
+                prev_c = local_close
+                maybe_ex = False
+                for b in tail:
+                    if b["open"] < prev_c - 0.01:
+                        maybe_ex = True
+                        break
+                    prev_c = b["close"]
+                if maybe_ex:
+                    xdxr = api.get_xdxr_info(market, code6) or []
+                    has_div = any(
+                        int(x.get("category", 0)) == 1
+                        and local_date < f"{int(x['year']):04d}{int(x['month']):02d}{int(x['day']):02d}" <= limit_day
+                        for x in xdxr
+                        if x.get("year")
+                    )
+                    if has_div:
+                        local_reasons[code] = f"缺口期间（{local_date}~{limit_day}）发生除权除息，请先在通达信下载盘后数据更新权息"
+                        continue
+                if closing_day and tail[-1]["trade_date"] != closing_day:
+                    local_reasons[code] = "停牌或无成交"
+                    continue
+                local_filled[code] = tail
+        finally:
+            api.disconnect()
+        return local_filled, local_reasons, ""
+
+    errs: list[str] = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for ch_filled, ch_reasons, ch_err in pool.map(run_chunk, [c for c in chunks if c]):
+            filled.update(ch_filled)
+            reasons.update(ch_reasons)
+            if ch_err:
+                errs.append(ch_err)
+    return filled, reasons, "；".join(errs)
+
+
+def _fetch_tencent_multiday(
+    pending: dict[str, tuple[float, str]], count: int, limit_day: str, closing_day: str
+) -> tuple[dict[str, list[dict]], dict[str, str], str]:
+    """HTTPS 兜底：腾讯前复权日线（若缺口内无除权，重合日 qfq 收盘与本地未复权收盘严格相等）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import urllib.request
+    from modules.tdx_local_client import to_symbol
+
+    filled: dict[str, list[dict]] = {}
+    reasons: dict[str, str] = {}
+    items = [c for c in pending if to_symbol(c)[:2] in ("sh", "sz")]
+    if not items:
+        return filled, reasons, ""
+
+    def fetch_one(code: str) -> tuple[str, list[dict] | None, str, str]:
+        sym = to_symbol(code)
+        local_close, local_date = pending[code]
+        last_err = ""
+        for base in _TENCENT_KLINE_HOSTS:
+            try:
+                url = f"{base}/appstock/app/fqkline/get?param={sym},day,,,{count},qfq"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", "ignore"))
+                data = (payload.get("data") or {}).get(sym) or {}
+                rows = data.get("qfqday") or data.get("day") or []
+                if not rows:
+                    return code, None, "停牌或无成交", ""
+                parsed = []
+                for r in rows:
+                    if not isinstance(r, list) or len(r) < 6:
+                        continue
+                    d = str(r[0]).replace("-", "")[:8]
+                    c_px = float(r[2])
+                    v_lots = float(r[5])
+                    if len(d) == 8 and d.isdigit() and c_px > 0:
+                        parsed.append({
+                            "trade_date": d,
+                            "open": float(r[1]),
+                            "close": c_px,
+                            "high": float(r[3]),
+                            "low": float(r[4]),
+                            "volume_shares": v_lots * 100.0,
+                            "amount_yuan": c_px * v_lots * 100.0,
+                        })
+                overlap_idx = next((i for i, b in enumerate(parsed) if b["trade_date"] == local_date), None)
+                if overlap_idx is None:
+                    return code, None, f"接口日线未覆盖本地截止日 {local_date}", ""
+                if abs(parsed[overlap_idx]["close"] - local_close) > 0.015:
+                    return code, None, f"缺口期间可能除权或价格口径不符（本地 {local_close} vs 接口 {parsed[overlap_idx]['close']}）", ""
+                tail = [b for b in parsed[overlap_idx + 1 :] if b["trade_date"] <= limit_day and b["volume_shares"] > 0]
+                if not tail or (closing_day and tail[-1]["trade_date"] != closing_day):
+                    return code, None, "停牌或无成交", ""
+                return code, tail, "", ""
+            except Exception as e:  # noqa: BLE001
+                last_err = str(e)
+        return code, None, "", last_err
+
+    errs: list[str] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(items))) as pool:
+        for code, tail, reason, err in pool.map(fetch_one, items):
+            if tail is not None:
+                filled[code] = tail
+            elif reason:
+                reasons[code] = reason
+            elif err and len(errs) < 3:
+                errs.append(f"腾讯日线：{err}")
+    return filled, reasons, "；".join(errs)
+
+
+def fill_multiday_bars(
+    targets: dict[str, tuple[float, str]], limit_day: str, closing_day: str = ""
+) -> tuple[dict[str, list[dict]], dict[str, int], dict[str, str], str]:
+    """当本地通达信滞后 2~15 个工作日时，按 通达信TQ → pytdx行情主站 → 腾讯日线 顺序补齐缺失的多根日线。"""
+    from modules.tdx_local_client import business_days_behind
+
+    if not targets:
+        return {}, {}, {}, ""
+    limit_dt = datetime.strptime(limit_day, "%Y%m%d").date()
+    max_gap = max(business_days_behind(last, limit_dt) for _, last in targets.values())
+    count = min(60, max(12, max_gap * 2 + 8))
+
+    filled: dict[str, list[dict]] = {}
+    source_counts: dict[str, int] = {}
+    final_reasons: dict[str, str] = {}
+    errors: list[str] = []
+
+    remaining = dict(targets)
+    tiers = [
+        ("通达信多日", _fetch_tq_multiday),
+        ("行情主站多日", _fetch_pytdx_multiday),
+        ("腾讯多日", _fetch_tencent_multiday),
+    ]
+    for name, fetcher in tiers:
+        if not remaining:
+            break
+        got, reasons, err = fetcher(remaining, count, limit_day, closing_day)
+        if err:
+            errors.append(err)
+        for code, bars_list in got.items():
+            filled[code] = bars_list
+            source_counts[name] = source_counts.get(name, 0) + 1
+            remaining.pop(code, None)
+        for code, r in reasons.items():
+            final_reasons[code] = f"{r}（{name}）"
+            remaining.pop(code, None)
+    for code in remaining:
+        final_reasons.setdefault(code, "多日日线来源均未返回")
+    return filled, source_counts, final_reasons, "；".join(errors)
+
+
+def prepare_today_overlay(
+    codes: list[str],
+    now: datetime | None = None,
+    *,
+    closing_day: str = "",
+    min_time: tuple[int, int] = QUOTE_AFTER,
+    allow_prior_closed: bool = False,
+) -> OverlayResult:
+    """收盘后（或单股诊断盘中/周末）本地缺近期 K 线时，自动补单根或多根（<=15个工作日），进程内有效。"""
+    from modules.tdx_local_client import TdxLocalClient, business_days_behind, configured_root, set_today_overlay
 
     now = now or datetime.now()
     result = OverlayResult()
-    if now.weekday() >= 5 or (now.hour, now.minute) < QUOTE_AFTER:
+    off_hours = now.weekday() >= 5 or (now.hour, now.minute) < min_time
+    if off_hours and not allow_prior_closed:
         return result
     root = configured_root()
     if root is None:
         return result
     client = TdxLocalClient(root)
     local: dict[str, tuple[float, str]] = {}
+    raw_local: dict[str, tuple[float, str]] = {}
     for code in dict.fromkeys(codes):
         series = client.raw_series(code)  # ETF 价格按 ×1000 解码，和个股一样换成元
         if series is not None:
-            local[code] = (float(series["close"][-1]), str(int(series["date"][-1])))
+            last = str(int(series["date"][-1]))
+            if closing_day and last >= closing_day:
+                continue
+            raw_close = float(series["close"][-1])
+            reference = raw_close
+            if closing_day:
+                from modules.tdx_local_client import tdx_qfq_coefficients, to_symbol
+                import numpy as np
+                a, b = tdx_qfq_coefficients(np.array([int(last), int(closing_day)]), client._events().get(to_symbol(code)))
+                reference = round(reference * a[0] + b[0], 2)
+            local[code] = (reference, last)
+            raw_local[code] = (raw_close, last)
     sources = quote_sources()
     try:
+        if closing_day:
+            def closed(fetch):
+                def get(batch):
+                    quotes = fetch(batch)
+                    return {code: q for code, q in quotes.items()
+                            if str(q.get("quote_time", ""))[:8] == closing_day
+                            and str(q.get("quote_time", ""))[8:12] >= "1500"}
+                return get
+            sources = [(name, closed(fetch)) for name, fetch in sources]
         overlay, result = fill_today_bars(local, sources)
     finally:
         if any(name == "通达信" for name, _ in sources):
@@ -386,16 +866,75 @@ def prepare_today_overlay(codes: list[str], now: datetime | None = None) -> Over
             from modules import tdx_tq
 
             tdx_tq.close()
+
+    # 若是在工作日开盘前做只读诊断（allow_prior_closed），上限只取昨天，避免把盘前集合竞价未成交快照算进来
+    if off_hours and now.weekday() < 5 and (now.hour, now.minute) < min_time:
+        limit = (now - timedelta(days=1)).strftime("%Y%m%d")
+    else:
+        limit = closing_day or now.strftime("%Y%m%d")
+
+    # 当本地通达信落后 2~15 个工作日导致单日实时快照因「中间缺 N 个工作日」跳过时，自动走多日日线补齐
+    limit_date = datetime.strptime(limit, "%Y%m%d").date()
+    gap_skipped_codes = {
+        code for code, reason in result.skipped
+        if "中间缺 " in reason or (closing_day and "各行情来源都没有" in reason)
+    }
+    multiday_targets = {
+        code: raw_local[code]
+        for code in gap_skipped_codes
+        if code in raw_local and 1 <= business_days_behind(raw_local[code][1], limit_date) <= MAX_MULTIDAY_GAP
+        and (code not in overlay)
+    }
+    if multiday_targets:
+        md_filled, md_sources, md_reasons, md_err = fill_multiday_bars(multiday_targets, limit, closing_day=closing_day)
+        if md_filled or md_reasons:
+            result.skipped = [
+                (c, r) for c, r in result.skipped
+                if c not in md_filled and c not in md_reasons
+            ]
+            for code, bars_list in md_filled.items():
+                overlay[code] = bars_list
+                result.trade_date = max(result.trade_date, bars_list[-1]["trade_date"])
+            for src_name, cnt in md_sources.items():
+                result.sources[src_name] = result.sources.get(src_name, 0) + cnt
+            for code, r in md_reasons.items():
+                result.skipped.append((code, r))
+            if md_err and not md_filled:
+                result.error = f"{result.error}；{md_err}".strip("；")
+
     # 补算历史日期时（now 是过去的某天），行情接口给的是「现在」的行情：比报告日期新的不要
-    limit = now.strftime("%Y%m%d")
-    late = [code for code, bar in overlay.items() if bar["trade_date"] > limit]
+    late: list[str] = []
+    for code, entry in list(overlay.items()):
+        if isinstance(entry, list):
+            kept_bars = [b for b in entry if b["trade_date"] <= limit]
+            if kept_bars:
+                overlay[code] = kept_bars
+            else:
+                late.append(code)
+        elif entry["trade_date"] > limit:
+            late.append(code)
     for code in late:
         del overlay[code]
         result.skipped.append((code, f"行情日期晚于 {limit}"))
-    if late:
+    if late or multiday_targets:
         result.applied = len(overlay)
-        result.trade_date = max((bar["trade_date"] for bar in overlay.values()), default="")
-        result.sources = {}
+        latest_bar_dates = [
+            (entry[-1]["trade_date"] if isinstance(entry, list) else entry["trade_date"])
+            for entry in overlay.values()
+        ]
+        result.trade_date = max(latest_bar_dates, default="")
+
+    # 顺带补齐上证指数 000001.SH 的日线尾巴，确保入选后表现的基准日历同步到最新交易日
+    if result.trade_date:
+        idx_series = client.raw_series("000001.SH")
+        if idx_series is not None:
+            idx_last = str(int(idx_series["date"][-1]))
+            idx_gap = business_days_behind(idx_last, datetime.strptime(result.trade_date, "%Y%m%d").date())
+            if 1 <= idx_gap <= MAX_MULTIDAY_GAP:
+                idx_tail = _fetch_index_tail_bars(float(idx_series["close"][-1]), idx_last, result.trade_date)
+                if idx_tail:
+                    overlay["000001.SH"] = idx_tail
+
     set_today_overlay(overlay)
     return result
 
@@ -452,6 +991,145 @@ def weekly_closes(rows: list[dict]) -> list[float]:
     return closes
 
 
+def weekly_ohlcv(rows: list[dict]) -> list[dict]:
+    """日线 → 完整周线 OHLCV（按 ISO 周分组聚合；当周未结束时截至最新一根，同通达信）。"""
+    weeks: list[dict] = []
+    last_key: tuple[int, int] | None = None
+    for row in rows:
+        d = datetime.strptime(str(row["trade_date"]), "%Y%m%d").date()
+        key = d.isocalendar()[:2]
+        o = float(row["open"])
+        h = float(row["high"])
+        l = float(row["low"])
+        c = float(row["close"])
+        v = float(row.get("vol") or 0.0)
+        amt = float(row.get("amount") or 0.0)
+        td = str(row["trade_date"])
+        if key == last_key and weeks:
+            w = weeks[-1]
+            w["trade_date"] = td
+            w["high"] = max(w["high"], h)
+            w["low"] = min(w["low"], l)
+            w["close"] = c
+            w["vol"] += v
+            w["amount"] += amt
+        else:
+            weeks.append({
+                "trade_date": td,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "vol": v,
+                "amount": amt,
+            })
+            last_key = key
+    return weeks
+
+
+def weekly_trend_lines(weekly_rows: list[dict]) -> tuple[float, float]:
+    """计算最新一根周线的知行白线 EMA(EMA(C,10),10) 与多空黄线 (MA14+MA28+MA57+MA114)/4。"""
+    import numpy as np
+    from modules.tdx_formulas import EMA, MA
+
+    if len(weekly_rows) < 30:
+        return 0.0, 0.0
+    C = np.array([float(r["close"]) for r in weekly_rows], dtype=np.float64)
+    white = EMA(EMA(C, 10), 10)
+    yellow = (MA(C, 14) + MA(C, 28) + MA(C, 57) + MA(C, 114)) / 4
+    w_val = float(white[-1]) if np.isfinite(white[-1]) else 0.0
+    y_val = float(yellow[-1]) if np.isfinite(yellow[-1]) else 0.0
+    return round(w_val, 4), round(y_val, 4)
+
+
+def real_weekly_b1_signals(code: str, rows: list[dict]) -> dict[str, tuple[str, str]]:
+    """按周线真实 B1 口径（专用于红利组：电力/银行/保险）检测周B1买点。
+
+    硬底线：周线白线 >= 周线黄线、周收盘 >= 周线黄线、周线缩量超卖且振幅温和。
+    返回 {week_trade_date: (kind, text)}，其中 week_trade_date 为该周最后一个交易日。
+    """
+    import numpy as np
+    from modules.tdx_formulas import ABS, COUNT, EMA, HHV, IF, LLV, MA, MAX, REF, SMA, _div
+
+    weekly_rows = weekly_ohlcv(rows)
+    n = len(weekly_rows)
+    if n < 114:
+        return {}
+    C = np.array([float(r["close"]) for r in weekly_rows], dtype=np.float64)
+    O = np.array([float(r["open"]) for r in weekly_rows], dtype=np.float64)
+    H = np.array([float(r["high"]) for r in weekly_rows], dtype=np.float64)
+    L = np.array([float(r["low"]) for r in weekly_rows], dtype=np.float64)
+    V = np.array([float(r["vol"]) for r in weekly_rows], dtype=np.float64)
+
+    white = EMA(EMA(C, 10), 10)
+    bbi = (MA(C, 3) + MA(C, 6) + MA(C, 12) + MA(C, 24)) / 4
+    yellow = (MA(C, 14) + MA(C, 28) + MA(C, 57) + MA(C, 114)) / 4
+
+    trend_floor = (~np.isnan(yellow)) & (yellow > 0) & (white >= yellow) & (C >= yellow) & (V > 0)
+    yellow_stable = COUNT(yellow >= REF(yellow, 1) * 0.998, 3) >= 2
+
+    ll9, hh9 = LLV(L, 9), HHV(H, 9)
+    rsv = IF(hh9 == ll9, 50, _div(C - ll9, hh9 - ll9) * 100)
+    k = SMA(rsv, 3, 1)
+    d = SMA(k, 3, 1)
+    j = 3 * k - 2 * d
+
+    lc = REF(C, 1)
+    rsi_den = SMA(ABS(C - lc), 3, 1)
+    rsi = _div(SMA(MAX(C - lc, 0), 3, 1), IF(rsi_den == 0, np.nan, rsi_den)) * 100
+
+    amp = (H - L) / MAX(lc, 0.01) * 100
+    chg = ABS(C - lc) / MAX(lc, 0.01) * 100
+    body = ABS(C - O) / MAX(O, 0.01) * 100
+
+    vol5, vol20, hv20 = MA(V, 5), MA(V, 20), HHV(V, 20)
+    vol_shrink = (V < vol20) | (V < hv20 * 0.618)
+    vol_super_shrink = (V < vol20) & ((V <= vol5) | (V < REF(V, 1)))
+    vol_extreme = V <= LLV(V, 20)
+
+    dist_w = ABS(C - white) / MAX(white, 0.01) * 100
+    dist_bbi = ABS(C - bbi) / MAX(bbi, 0.01) * 100
+    dist_y = ABS(C - yellow) / MAX(yellow, 0.01) * 100
+    near_sup = (
+        ((C >= white) & (dist_w <= 3.5))
+        | ((C >= bbi) & (dist_bbi <= 3.0))
+        | ((C >= yellow) & (dist_y <= 3.0))
+    )
+
+    j_super = (j < 5) | ((REF(j, 1) < 5) & (j > REF(j, 1)) & (j < 20))
+    j_std = (j < 20) | (rsi < 35) | ((REF(j, 1) < 12) & (j > REF(j, 1)) & (j < 28))
+
+    hit_super = (
+        trend_floor
+        & yellow_stable
+        & j_super
+        & (rsi < 45)
+        & vol_super_shrink
+        & (amp <= 10.0)
+        & (chg <= 5.0)
+        & ((body <= 2.5) | near_sup | vol_extreme)
+    )
+    hit_std = (
+        trend_floor
+        & yellow_stable
+        & j_std
+        & vol_shrink
+        & (amp <= 10.0)
+        & (chg <= 5.0)
+        & ((body <= 2.5) | near_sup | vol_extreme)
+    )
+
+    out: dict[str, tuple[str, str]] = {}
+    for i in range(n):
+        jv = float(j[i]) if np.isfinite(j[i]) else 0.0
+        day = str(weekly_rows[i]["trade_date"])
+        if bool(hit_super[i]):
+            out[day] = ("周超级B1", f"周线超级B1 J={jv:.1f}")
+        elif bool(hit_std[i]):
+            out[day] = ("周B1", f"周线B1 J={jv:.1f}")
+    return out
+
+
 def flyaway_verdict(red_bricks: int, brick_trend: str, pct_chg: float, close: float, bbi: float) -> str:
     """放飞：第四块红砖必放飞；BBI 之上的中阳(≥4%) / 大阳(≥7%) 放飞。返回空串表示不触发。"""
     if brick_trend == "RED" and red_bricks == 4:
@@ -468,6 +1146,173 @@ def is_true_b1(kind: str, description: str) -> bool:
     if kind in ("SB1", "超级B1"):
         return True
     return kind == "B1" and description.strip().startswith("B1买点")
+
+
+def real_b1_signals(code: str, rows: list[dict]) -> dict[str, tuple[str, str]]:
+    """按真实 B1 口径（知行超级B1 + 副图 ZXB1金砖 7 类 B1，且硬性要求白线>=黄线、收盘>=黄线不破位）
+    逐日检测 B1 买点。返回 {trade_date: (b1_kind, b1_text)}。
+    """
+    import numpy as np
+    from modules.tdx_formulas import (
+        ABS, BARSLAST, COUNT, CROSS, EMA, EVERY, EXIST, HHV, HHVBARS, IF, LLV, MA, MAX, REF, SMA, _div,
+    )
+
+    n = len(rows)
+    if n < 30:
+        return {}
+    clean_code = "".join(ch for ch in str(code) if ch.isdigit())
+    C = np.array([float(r["close"]) for r in rows], dtype=np.float64)
+    O = np.array([float(r["open"]) for r in rows], dtype=np.float64)
+    H = np.array([float(r["high"]) for r in rows], dtype=np.float64)
+    L = np.array([float(r["low"]) for r in rows], dtype=np.float64)
+    V = np.array([float(r["vol"]) for r in rows], dtype=np.float64)
+
+    white = EMA(EMA(C, 10), 10)
+    bbi = (MA(C, 3) + MA(C, 6) + MA(C, 12) + MA(C, 24)) / 4
+    yellow = (MA(C, 14) + MA(C, 28) + MA(C, 57) + MA(C, 114)) / 4
+    ma60 = MA(C, 60)
+
+    # 硬底线：白线 >= 黄线 且 收盘严格站稳黄线（跌破黄线一律不算 B1）且当日有正常成交
+    trend_floor = (~np.isnan(yellow)) & (yellow > 0) & (white >= yellow) & (C >= yellow) & (V > 0)
+
+    ll9, hh9 = LLV(L, 9), HHV(H, 9)
+    rsv = IF(hh9 == ll9, 50, _div(C - ll9, hh9 - ll9) * 100)
+    k = SMA(rsv, 3, 1)
+    d = SMA(k, 3, 1)
+    j = 3 * k - 2 * d
+
+    lc = REF(C, 1)
+    rsi_den = SMA(ABS(C - lc), 3, 1)
+    rsi = _div(SMA(MAX(C - lc, 0), 3, 1), IF(rsi_den == 0, np.nan, rsi_den)) * 100
+    rj = rsi + j
+
+    # 1) 知行超级B1（单股/持仓/红利组检验技术形态，不设 50 亿市值硬门槛）
+    wide_code = clean_code.startswith(("30", "68", "4", "8", "9"))
+    zd_lim = 6.0 if wide_code else 4.0
+    zf_lim = 8.0 if wide_code else 5.0
+    yellow_stable = COUNT(yellow >= REF(yellow, 1), 3) >= 2
+    j_super_loc = (j < 0) | ((REF(j, 1) < 0) & (j > REF(j, 1)) & (j < 15))
+    day_amp_prev = (H - L) / MAX(lc, 0.01) * 100
+    day_chg_prev = ABS(C - lc) / MAX(lc, 0.01) * 100
+    small_body = ABS(C - O) / MAX(O, 0.01) * 100 <= 1.5
+    vol5, vol20 = MA(V, 5), MA(V, 20)
+    vol_shrink_super = (V < vol20) & ((V <= vol5) | (V < REF(V, 1)))
+    vol_extreme = V <= LLV(V, 20)
+    dist_w = ABS(C - white) / MAX(white, 0.01) * 100
+    low_dist_w = ABS(L - white) / MAX(white, 0.01) * 100
+    dist_bbi = ABS(C - bbi) / MAX(bbi, 0.01) * 100
+    low_dist_bbi = ABS(L - bbi) / MAX(bbi, 0.01) * 100
+    dist_y = ABS(C - yellow) / MAX(yellow, 0.01) * 100
+    near_sup = (
+        ((C >= white) & ((dist_w <= 3) | (low_dist_w <= 1)))
+        | ((C >= bbi) & ((dist_bbi <= 2) | (low_dist_bbi <= 1)))
+        | ((C >= yellow) & (dist_y <= 2))
+    )
+    hit_zhixing_sb1 = (
+        (np.arange(1, n + 1) >= 120)
+        & trend_floor
+        & yellow_stable
+        & j_super_loc
+        & (rsi < 40)
+        & vol_shrink_super
+        & (day_amp_prev <= zf_lim)
+        & (day_chg_prev <= zd_lim)
+        & (small_body | near_sup | vol_extreme)
+    )
+
+    # 2) 副图 ZXB1金砖（指标/金砖B1.txt）7 类真实 B1（统一叠加 trend_floor 硬性不破黄线约束）
+    d3 = HHV(C, 3) - LLV(L, 3)
+    short = 100 * (C - LLV(L, 3)) / IF(d3 == 0, 1, d3)
+    d20 = HHV(C, 20) - LLV(L, 20)
+    long20 = 100 * (C - LLV(L, 20)) / IF(d20 == 0, 1, d20)
+
+    wide = wide_code | EXIST(_div(C, lc) > 1.15, 200)
+    amp_lim = IF(wide, 8.0, 5.0)
+    loose = IF(wide, 0.9, 1.0)
+    amp = (H - L) / IF(L == 0, 1, L) * 100
+    chg = ABS(C - lc) / IF(lc == 0, 1, lc) * 100 * loose
+    up_cross = (C > lc) & ((ABS(C - O) / IF(O == 0, 1, O) * 100 * loose) < 1.8)
+    needle = ((short <= 20) & (long20 >= 75)) | ((long20 - short) >= 70)
+    bowl = (COUNT(long20 >= 75, 8) >= 6) & (COUNT(short <= 70, 7) >= 4) & (COUNT(short <= 50, 8) >= 1)
+    fork = EVERY(long20 >= 75, 8) & (COUNT(short <= 50, 6) >= 2) & (COUNT(short <= 20, 7) >= 1)
+    red_fat = (COUNT(C >= O, 15) > 7) | (COUNT(C > lc, 11) > 5)
+
+    vday = HHVBARS(V, 40)
+    not_big_green = (REF(C, vday) >= REF(C, vday + 1)) | (REF(C, vday) >= REF(O, vday))
+    big_ok = not_big_green | (vday >= 15)
+
+    hv20, hv30, hv50, lv20 = HHV(V, 20), HHV(V, 30), HHV(V, 50), LLV(V, 20)
+    shrink = (V < hv20 * 0.416) | (V < hv50 / 3)
+    back_shrink = (V < hv20 * 0.45) | (V < hv50 / 3)
+    fair_shrink = (V < hv20 * 0.618) | (V < hv50 / 3)
+    super_shrink = (V < hv30 / 4) | (V < hv50 / 6)
+
+    lj20, lr14, lrj15, lrj25 = LLV(j, 20), LLV(rsi, 14), LLV(rj, 15), LLV(rj, 25)
+    ln20, hn20 = LLV(L, 20), HHV(H, 20)
+    lm50, hm50 = LLV(L, 50), HHV(H, 50)
+    h12, l14 = HHV(H, 12), LLV(L, 14)
+    near_amp = (hn20 - ln20) / IF(ln20 == 0, 1, ln20) * 100
+    far_amp = (hm50 - lm50) / IF(lm50 == 0, 1, lm50) * 100
+    washed = (COUNT(needle, 10) >= 2) | bowl | fork
+    active = (near_amp >= 15) | ((h12 - l14) / IF(l14 == 0, 1, l14) * 100 >= 11) | (far_amp >= 30) | washed
+
+    strong = (
+        EVERY(yellow >= REF(yellow, 1) * 0.999, 13)
+        & (white >= REF(white, 1))
+        & EVERY(white > yellow, 20)
+        & EVERY(white >= REF(white, 1), 11)
+        & red_fat
+    )
+    since_cross = BARSLAST(CROSS(C, yellow))
+    super_bull = (
+        (EVERY(bbi >= REF(bbi, 1) * 0.999, 20) | (COUNT(bbi >= REF(bbi, 1), 25) >= 23))
+        & ((near_amp >= 30) | (far_amp > 80))
+        & (since_cross > 12)
+    )
+
+    dw = ABS(C - white) / IF(C == 0, 1, C) * 100
+    lw = ABS(L - white) / IF(white == 0, 1, white) * 100
+    db = ABS(C - bbi) / IF(C == 0, 1, C) * 100
+    lb = ABS(L - bbi) / IF(bbi == 0, 1, bbi) * 100
+    dy = ABS(C - yellow) / IF(yellow == 0, 1, yellow) * 100
+    back_white = (
+        ((C >= white) & (dw <= 2))
+        | ((C < white) & (dw < 0.8))
+        | ((C >= bbi) & (db < 2.5) & (lb < 1) & (dw <= 3) & (chg < 1) & (C > lc))
+    )
+    white_sup = (C >= white) & (dw < 1.5)
+    hold_sup = ((lw < 1) | (lb < 0.5)) & (C > white) & (dw <= 3.5)
+    back_yellow = (C >= yellow) & ((dy <= 1.5) | ((dy <= 2) & (chg < 1)))
+
+    b_turn = trend_floor & ((rsi - 15) >= REF(rsi, 1)) & ((REF(rsi, 1) < 20) | (REF(j, 1) < 14)) & (amp < amp_lim + 0.5) & ((chg < 2.3) | (up_cross & (chg < 4))) & big_ok & active
+    b_over = trend_floor & ((j < 14) | (rsi < 23)) & ((rj < 55) | (j == lj20)) & (amp < amp_lim) & ((chg < 2.5) | up_cross) & big_ok & (shrink | (fair_shrink & (chg < 1))) & active
+    b_raw = trend_floor & (white > yellow) & (yellow >= REF(yellow, 1)) & ((j < 13) | (rsi < 21)) & (rj < lrj15 * 1.5) & fair_shrink & big_ok & ((ABS(C - O) * 100 / IF(O == 0, 1, O) < 1.5) | super_shrink | (fair_shrink & (V < lv20 * 1.1) & (j == lj20)) | (fair_shrink & ((dw < 1.8) | (db < 1.5) | (dy < 2.8)))) & active
+    b_super = trend_floor & ((j < 14) | (rsi < 23)) & (rj < 60) & (far_amp >= 45) & ((amp < amp_lim) | ((near_amp >= 60) & (amp < amp_lim + 3.2) & (C > O) & (C > white))) & (((C < O) & (V < REF(V, 1))) | (C >= O)) & ((chg < 2) | up_cross) & big_ok & super_shrink & active
+    b_white = trend_floor & strong & ((j < 30) | (rsi < 40) | washed) & (rj < 70) & ((amp < amp_lim + 0.5) | (dw < 1) | (db < 1)) & back_white & ((chg < 2) | ((chg < 5) & white_sup)) & big_ok & back_shrink & active & (L <= lc)
+    b_bull = trend_floor & super_bull & ((j < 35) | (rsi < 45) | washed) & (rj < 80) & (rj == lrj25) & (amp < amp_lim + 1) & ((chg < 2.5) | (dw < 2)) & hold_sup & big_ok & active & fair_shrink
+    b_yellow = trend_floor & ((j < 13) | (rsi < 18)) & back_yellow & big_ok & (shrink | (fair_shrink & ((j == lj20) | (rsi == lr14)))) & (yellow >= REF(yellow, 1) * 0.997) & (ma60 >= REF(ma60, 1)) & (near_amp >= 11.9) & (far_amp >= 19.5)
+
+    out: dict[str, tuple[str, str]] = {}
+    for i in range(n):
+        jv = float(j[i]) if np.isfinite(j[i]) else 0.0
+        day = str(rows[i]["trade_date"])
+        if bool(hit_zhixing_sb1[i]):
+            out[day] = ("超级B1", f"知行超级B1 J={jv:.1f}")
+        elif bool(b_super[i]):
+            out[day] = ("超级B1", f"超缩量B1 J={jv:.1f}")
+        elif bool(b_raw[i]):
+            out[day] = ("B1", f"标准B1 J={jv:.1f}")
+        elif bool(b_over[i]):
+            out[day] = ("B1", f"缩量超卖B1 J={jv:.1f}")
+        elif bool(b_white[i]):
+            out[day] = ("B1", f"回踩白线B1 J={jv:.1f}")
+        elif bool(b_bull[i]):
+            out[day] = ("B1", f"强势回踩B1 J={jv:.1f}")
+        elif bool(b_yellow[i]):
+            out[day] = ("B1", f"回踩黄线B1 J={jv:.1f}")
+        elif bool(b_turn[i]):
+            out[day] = ("B1", f"超卖拐头B1 J={jv:.1f}")
+    return out
 
 
 def sell_label(kind: str, description: str) -> str:
@@ -500,12 +1345,18 @@ def add_position_verdict(streak: int) -> str:
 
 def line_position(close: float, white: float, yellow: float) -> str:
     """相对白线（短期趋势）和黄线（多空线）的位置。"""
-    if white <= 0 or yellow <= 0:
+    if min(close, white, yellow) <= 0:
         return ""
-    if close >= white:
+    if close == white == yellow:
+        return "收在白黄线上"
+    if close == white:
+        return "收在白线" + ("、黄线上方" if close > yellow else "、黄线下方")
+    if close == yellow:
+        return "收在黄线" + ("、白线上方" if close > white else "、白线下方")
+    if close > max(white, yellow):
         return "白线上方"
-    if close >= yellow:
-        return "白黄之间"
+    if close > min(white, yellow):
+        return "白黄之间" if white > yellow else "白线上方、黄线下方"
     return "跌破黄线"
 
 
@@ -612,6 +1463,7 @@ class StockView:
     flyaway: str = ""
     sells: list[str] = field(default_factory=list)
     sells_today: list[str] = field(default_factory=list)
+    sell_dates: dict[str, list[str]] = field(default_factory=dict)
     boll_day: str = ""
     boll_week: str = ""
     macd_veto: bool = False
@@ -624,17 +1476,31 @@ class StockView:
     green_before: int = 0
     #: 今天的最低价低于这段绿砖的最低价（翻红但创新低）
     new_low: bool = False
+    #: 周线 B1（供红利组周线筛选使用）
+    weekly_b1_today: str = ""
+    weekly_b1_text: str = ""
+    weekly_b1_streak: int = 0
+    weekly_white: float = 0
+    weekly_yellow: float = 0
+    #: 瑕疵 B1 识别（阶梯量 / 3/4阴量线 / 近10日倍量阴）
+    b1_flaws: list[str] = field(default_factory=list)
+    b1_flaw_penalty: int = 0
+    effective_b1_score: float = 0.0
+    #: P2：双硬止损线与凯利/台费单股仓位上限
+    dual_stop: dict = field(default_factory=dict)
+    kelly_sizing: dict = field(default_factory=dict)
 
 
-def analyze_view(code: str, industry: str = "") -> StockView:
+def analyze_view(code: str, industry: str = "", *, amv_gate_level: str = "OPEN") -> StockView:
     from modules.cli_commands.analyze import analyze_core
     from modules.indicators.data_layer import DailyData
     from modules.indicators.price_patterns.brick import detect_four_brick_system
     from modules.strategies.core import get_kline_data
 
     view = StockView(code=code, industry=industry)
+    is_dividend = industry in DIVIDEND_INDUSTRIES.values()
     try:
-        rows = get_kline_data(code, days=400)
+        rows = get_kline_data(code, days=1200 if is_dividend else 400)
         if len(rows) < 30:
             view.error = "K线不足"
             return view
@@ -674,29 +1540,90 @@ def analyze_view(code: str, industry: str = "") -> StockView:
     trade_dates = [str(r["trade_date"]) for r in rows]
     recent_dates = set(trade_dates[-SELL_LOOKBACK:])
     today = trade_dates[-1]
-    buy_dates: set[str] = set()
+    s_sell_days: set[str] = set()
     for signal in core["signals"]:
         kind = signal.strategy.value
         day = str(signal.trade_date)
         description = (signal.description or "").strip()
-        if kind in BUY_STRATEGIES and is_true_b1(kind, description):
-            buy_dates.add(day)
-            if day == today and not view.b1_today:
-                view.b1_today = "超级B1" if kind in ("SB1", "超级B1") else "B1"
-                view.b1_text = description
-        if kind in SELL_STRATEGIES and day in recent_dates:
+        if kind in SELL_STRATEGIES:
             label = sell_label(kind, description)
-            if label not in view.sells:
-                view.sells.append(label)
-            if day == today and label not in view.sells_today:
-                view.sells_today.append(label)
-    view.b1_streak = b1_streak(buy_dates, trade_dates)
+            if label != BRICK_FLIP:
+                s_sell_days.add(day)
+            if day in recent_dates:
+                signal_dates = view.sell_dates.setdefault(label, [])
+                if day not in signal_dates:
+                    signal_dates.append(day)
+                if label not in view.sells:
+                    view.sells.append(label)
+                if day == today and label not in view.sells_today:
+                    view.sells_today.append(label)
+
+    # 统一采用真实 B1 口径（知行超级B1 / ZXB1金砖），并严格剔除破黄线、S 类卖出信号、MACD一票否决与今日红砖翻绿
+    b1_by_day = real_b1_signals(code, rows)
+    buy_dates = set(b1_by_day) - s_sell_days
+    has_recent_s_sell = any(s != BRICK_FLIP for s in view.sells)
+    b1_blocked_today = (
+        view.yellow <= 0
+        or view.close < view.yellow
+        or has_recent_s_sell
+        or view.macd_veto
+        or view.brick_action == "止损"
+    )
+    if not b1_blocked_today and today in buy_dates:
+        view.b1_today, view.b1_text = b1_by_day[today]
+        view.b1_streak = b1_streak(buy_dates, trade_dates)
+    else:
+        view.b1_today = ""
+        view.b1_text = ""
+        view.b1_streak = 0
     view.b1_score = float(getattr(score, "b1_score", 0) or 0)
+    from modules.sector_breadth import detect_b1_flaws
+
+    flaws, penalty = detect_b1_flaws(rows)
+    view.b1_flaws = flaws
+    view.b1_flaw_penalty = penalty
+    view.effective_b1_score = round(max(0.0, view.b1_score - penalty), 2)
+
+    # P2：双硬止损线 + 凯利/台费仓位上限
+    from modules.risk_sizing import compute_dual_stop_loss, compute_kelly_position_cap
+
+    view.dual_stop = compute_dual_stop_loss(rows, yellow_line=view.yellow)
+    stop_pct = abs(float(view.dual_stop.get("primary_stop_pct") or -7.0))
+    target_px = getattr(diagnosis, "target_price", None)
+    target_pct = (
+        max(8.0, (float(target_px) / view.close - 1.0) * 100.0)
+        if target_px and view.close > 0 and float(target_px) > view.close
+        else 15.0
+    )
+    view.kelly_sizing = compute_kelly_position_cap(
+        stop_loss_pct=stop_pct,
+        target_gain_pct=target_pct,
+        amv_gate_level=amv_gate_level,
+        flaw_penalty=penalty,
+    )
     view.add_verdict = add_position_verdict(view.b1_streak)
     view.flyaway = flyaway_verdict(view.red_bricks, view.brick_trend, view.pct_chg, view.close, float(result.bbi or 0))
     closes = [float(r["close"]) for r in rows]
     view.boll_day = boll_position(closes)
     view.boll_week = boll_position(weekly_closes(rows))
+
+    # 周线黄白双线与周线 B1（红利组核心依据；其余个股若周线充足也一并计算）
+    w_rows = weekly_ohlcv(rows)
+    view.weekly_white, view.weekly_yellow = weekly_trend_lines(w_rows)
+    if w_rows:
+        w_dates = [str(r["trade_date"]) for r in w_rows]
+        w_today = w_dates[-1]
+        wb1_by_week = real_weekly_b1_signals(code, rows)
+        weekly_blocked = (
+            view.weekly_yellow <= 0
+            or view.close < view.weekly_yellow
+            or has_recent_s_sell
+            or view.macd_veto
+            or view.brick_action == "止损"
+        )
+        if not weekly_blocked and w_today in wb1_by_week:
+            view.weekly_b1_today, view.weekly_b1_text = wb1_by_week[w_today]
+            view.weekly_b1_streak = b1_streak(set(wb1_by_week), w_dates)
     return view
 
 
@@ -714,18 +1641,25 @@ def buy_reasons(view: StockView, sources: list[str]) -> list[str]:
     elif view.brick_trend == "RED" and view.red_bricks:
         reasons.append(f"第{view.red_bricks}块红砖")
     if view.line in ("白线上方", "白黄之间"):
-        reasons.append("回踩白黄之间" if view.line == "白黄之间" else view.line)
+        reasons.append(view.line)
     return reasons
 
 
 # ───────────────────────── 活跃市值 ─────────────────────────
 
 
-def amv_summary(series_days: int = AMV_SERIES_DAYS) -> dict | None:
-    from modules.active_market_value import load_active_market_value, market_states, next_day_triggers
+def amv_summary(series_days: int = AMV_SERIES_DAYS, through: str = "") -> dict | None:
+    from modules.active_market_value import (
+        amv_technical_snapshot,
+        load_active_market_value,
+        market_states,
+        next_day_triggers,
+    )
 
     try:
         points = load_active_market_value()
+        if through:
+            points = [p for p in points if p.date.replace("-", "") <= through]
         states = market_states(points)
     except (OSError, ValueError) as e:
         logger.warning("读取活跃市值失败: %s", e)
@@ -734,21 +1668,62 @@ def amv_summary(series_days: int = AMV_SERIES_DAYS) -> dict | None:
         return None
     last = states[-1]
     trig = next_day_triggers(last)
-    days_in_state = sum(1 for s in states if s.since == last.since and s.state == last.state)
+    snap = amv_technical_snapshot(points, states) or {}
+    days_in_state = snap.get(
+        "days_in_state",
+        sum(1 for s in states if s.since == last.since and s.state == last.state),
+    )
     by_date = {p.date: p for p in points}
+    metrics_by_date = {m["date"]: m for m in snap.get("series_metrics", [])}
 
     def bar(s) -> dict:
-        # 开高低收都给（2026-11-05：日报和工作台画 K 线）；旧报告只有 close，前端退回折线
+        # 开高低收都给（2026-11-05：日报和工作台画 K 线），并附带 MA10 与自身黄白双线
         p = by_date.get(s.date)
         if p is None:
             return {"date": s.date, "close": 0, "state": s.state}
-        return {"date": s.date, "open": p.open, "high": p.high, "low": p.low, "close": p.close, "state": s.state}
+        m = metrics_by_date.get(s.date, {})
+        item = {
+            "date": s.date,
+            "open": p.open,
+            "high": p.high,
+            "low": p.low,
+            "close": p.close,
+            "state": s.state,
+        }
+        if m.get("ma10") is not None:
+            item["ma10"] = m["ma10"]
+        if m.get("white") is not None:
+            item["white"] = m["white"]
+        if m.get("yellow") is not None:
+            item["yellow"] = m["yellow"]
+        return item
+
     return {
         "date": last.date,
         "state": last.state,
         "since": last.since,
         "days_in_state": days_in_state,
+        "bull_days": snap.get("bull_days", days_in_state if last.state == "BULL" else 0),
         "pct_chg": last.pct_chg,
+        "two_day_sum": last.two_day_sum,
+        "state_cum_pct": snap.get("state_cum_pct", 0.0),
+        "close": snap.get("close"),
+        "ma10": snap.get("ma10"),
+        "above_ma10": snap.get("above_ma10", False),
+        "dist_ma10_pct": snap.get("dist_ma10_pct"),
+        "white": snap.get("white"),
+        "yellow": snap.get("yellow"),
+        "above_white": snap.get("above_white", False),
+        "above_yellow": snap.get("above_yellow", False),
+        "white_above_yellow": snap.get("white_above_yellow", False),
+        "line_position": snap.get("line_position", ""),
+        "upper_shadow_ratio": snap.get("upper_shadow_ratio", 0.0),
+        "upper_shadow_pct": snap.get("upper_shadow_pct", 0.0),
+        "upper_shadow_warning": snap.get("upper_shadow_warning", False),
+        "recent_fakeouts_20d": snap.get("recent_fakeouts_20d", 0),
+        "gate_level": snap.get("gate_level", "WAIT"),
+        "gate_hint": snap.get("gate_hint", ""),
+        "warnings": snap.get("warnings", []),
         "bull_at": trig["next_day_bull_at"],
         "bear_at": trig["next_day_bear_at"],
         "series": [bar(s) for s in states[-series_days:]],
@@ -767,11 +1742,13 @@ def load_history(data_dir: Path, before: str) -> list[dict]:
     """之前各天存下的报告数据（不含 before 当天），按日期升序。"""
     reports = []
     for day in report_days(data_dir):
-        if day >= before:
+        if before and day >= before:
             continue
         path = data_dir / f"{day}.json"
         try:
-            reports.append(json.loads(path.read_text(encoding="utf-8")))
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(report, dict) and report.get("date") == day and signal_report_valid(report):
+                reports.append(report)
         except (OSError, ValueError) as e:
             logger.warning("跳过读不了的历史报告 %s: %s", path, e)
     return reports
@@ -794,28 +1771,51 @@ def latest_session_date(fetch=None) -> str:
     return max((d for d in days if len(d) == 8 and d.isdigit()), default="")
 
 
-def report_for_session(data_dir: Path, session_date: str, recent: int = 10) -> str:
-    """最近几份报告里，数据日期是 ``session_date`` 的那份的文件日期（YYYY-MM-DD）；没有返回空串。"""
-    for day in reversed(report_days(data_dir)[-recent:]):
-        try:
-            data = json.loads((data_dir / f"{day}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if data.get("data_date") == session_date:
-            return day
+def manual_session(data_dir: Path, now: datetime, local_days: list[str], quote_day: str) -> tuple[str, str]:
+    """在报告归档范围内按真实交易日选最近缺口，返回目标和最新已收盘日。"""
+    current = now.strftime("%Y%m%d")
+    days = sorted({d for d in [*local_days, quote_day] if len(d) == 8 and
+                   (d < current or (d == current and (now.hour, now.minute) >= QUOTE_AFTER))})
+    if not days:
+        return "", ""
+    latest = days[-1]
+    archived = report_days(data_dir)
+    first = archived[0].replace("-", "") if archived else latest
+    for day in reversed(days):
+        if day < first:
+            break
+        iso = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+        if not (data_dir / f"{iso}.json").is_file():
+            return day, latest
+        if day == latest and not report_for_session(data_dir, day):
+            return day, latest
+    return (current if current == latest else ""), latest
+
+
+def report_for_session(data_dir: Path, session_date: str) -> str:
+    """返回当天已成功发布到工作台的日报日期。"""
+    day = f"{session_date[:4]}-{session_date[4:6]}-{session_date[6:]}"
+    try:
+        report = json.loads((data_dir / f"{day}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if (isinstance(report, dict) and report.get("date") == day and
+            (signal_report_valid(report) or (report.get("backfilled") and not picks_publish_error(report))) and
+            (report.get("dsh_sync") or {}).get("ok") is True):
+        return day
     return ""
 
 
-def skip_reason(data_dir: Path, session_date: str, today: date) -> str:
-    """任务计划用：今天没有新的交易日（休市或还没开盘），且最近一个交易日的报告已经有了，返回跳过说明。
-
-    报告按运行当天命名，休市日再跑一次会多出一份内容和上一交易日重复的报告，还要让指南针空等、
-    请求几千只股票的行情。今天是交易日、查不到最近交易日、或上一个交易日还没有报告时返回空串，照常生成。
-    """
-    if not session_date or session_date >= f"{today:%Y%m%d}":
-        return ""
-    day = report_for_session(data_dir, session_date)
-    return f"今天没有新的交易日（最近一个是 {session_date}），它的报告 {day} 已经生成" if day else ""
+def skip_reason(data_dir: Path, session_date: str, today: date, *, skip_published: bool = True) -> str:
+    """休市或当天已发布则跳过；交易日由上证日线和沪市收盘行情确认。"""
+    if today.weekday() >= 5:
+        return "周末休市"
+    expected = today.strftime("%Y%m%d")
+    if skip_published and report_for_session(data_dir, expected):
+        return f"{today.isoformat()} 的名单已成功发布"
+    if session_date and session_date != expected:
+        return f"未确认当天收盘（最近交易日 {session_date}）"
+    return ""
 
 
 def follow_up_section(history: list[dict]) -> dict:
@@ -832,11 +1832,7 @@ def follow_up_section(history: list[dict]) -> dict:
 
     calendar = [str(r["trade_date"]) for r in rows_of("000001.SH", "raw")] or None
     entries: list[dict] = []
-    # 同一个数据日期只算一次：休市日、补跑会多出文件名不同、内容相同的报告，以后生成的为准
-    latest: dict[str, dict] = {}
     for report in history:
-        latest[report.get("data_date") or report.get("date", "")] = report
-    for report in latest.values():
         pick_date = report.get("data_date", "")
         bench = follow_up_returns(rows_of("000001.SH", "raw"), pick_date, calendar=calendar)
         for pick in report.get("picks", []):
@@ -919,7 +1915,8 @@ def run_block_selection(blocks: tuple[str, ...], trade_date: str, use_tq: bool =
             if not local_only:
                 return picks, "通达信", "", scanned, 0
             run = run_selection(names=local_only, trade_date=trade_date)
-            picks.update({name: run.picks.get(name, []) for name in local_only})
+            if run.scanned:
+                picks.update(run.picks)
             note = f"{'、'.join(local_only)}：通达信里没有这个公式，用本地移植版算"
             return picks, "通达信", note, max(scanned, run.scanned), len(run.errors)
         finally:
@@ -935,6 +1932,74 @@ def _view_dict(view: StockView) -> dict:
     return asdict(view)
 
 
+def filter_dividend_b1(views: list[dict], trade_date: str) -> list[dict]:
+    """只保留报告交易日出现真实 B1、白线严格高于有效黄线、收盘不破黄线且未触发任何选股风控/S卖出信号的个股。"""
+    kept: list[dict] = []
+    for view in views:
+        yellow = float(view.get("yellow") or 0)
+        white = float(view.get("white") or 0)
+        if not (trade_date and view.get("as_of") == trade_date and view.get("b1_today") and not view.get("error") and 0 < yellow < white):
+            continue
+        raw_close = view.get("close")
+        close = yellow if raw_close is None else float(raw_close)
+        if close < yellow:
+            continue
+        exclusion = selection_exclusion(
+            str(view.get("name") or ""),
+            list(view.get("sells") or []),
+            str(view.get("brick_action") or ""),
+            int(view.get("red_bricks") or 0),
+            bool(view.get("macd_veto")),
+            close,
+            yellow,
+            white=white,
+            green_before=int(view.get("green_before") or 0),
+            new_low=bool(view.get("new_low")),
+        )
+        if exclusion:
+            continue
+        kept.append(view)
+    return kept
+
+
+def filter_dividend_weekly_b1(views: list[dict], trade_date: str) -> list[dict]:
+    """红利组周线 B1 筛选：当周出现真实周 B1、周线白线严格高于有效周线黄线、收盘不破周线黄线，
+    且日线未触发 ST / 近期 S 卖出信号 / MACD 一票否决 / 今日红砖翻绿。
+    """
+    kept: list[dict] = []
+    for view in views:
+        w_yellow = float(view.get("weekly_yellow") or 0)
+        w_white = float(view.get("weekly_white") or 0)
+        if not (
+            trade_date
+            and view.get("as_of") == trade_date
+            and view.get("weekly_b1_today")
+            and not view.get("error")
+            and 0 < w_yellow < w_white
+        ):
+            continue
+        raw_close = view.get("close")
+        close = w_yellow if raw_close is None else float(raw_close)
+        if close < w_yellow:
+            continue
+        exclusion = selection_exclusion(
+            str(view.get("name") or ""),
+            list(view.get("sells") or []),
+            str(view.get("brick_action") or ""),
+            int(view.get("red_bricks") or 0),
+            bool(view.get("macd_veto")),
+            close,
+            w_yellow,
+            white=w_white,
+            green_before=int(view.get("green_before") or 0),
+            new_low=bool(view.get("new_low")),
+        )
+        if exclusion:
+            continue
+        kept.append(view)
+    return kept
+
+
 # ───────────────────────── 工作台复核 ─────────────────────────
 
 #: 复核一次最多看几只（每只约半秒）
@@ -946,6 +2011,48 @@ HK_NOTES = [
     "本地没有港股除权记录，港股 K 线未复权，除权除息日附近的指标会失真",
     "活跃市值是 A 股指标，对港股只作背景",
 ]
+HK_CHART_NOTES = [HK_NOTES[0], "日线与主图同源，按主图价格口径计算", HK_NOTES[2]]
+
+
+def review_hk_bars(codes: list[str], source: str, payload: object) -> dict:
+    """用工作台主图的一整段港股日线运行当前诊断。"""
+    from modules.tdx_local_client import supplied_kline_snapshot
+
+    code = codes[0].strip().upper() if len(codes) == 1 else ""
+    if not re.fullmatch(r"[0-9]{5}\.HK", code):
+        raise ValueError("--bars-stdin 仅接受一只港股（如 00700.HK）")
+    if not isinstance(payload, dict) or payload.get("symbol") != code:
+        raise ValueError("输入日线的 symbol 必须与复核代码一致")
+    bars = payload.get("bars")
+    if not isinstance(bars, list) or not bars:
+        raise ValueError("没有可用的主图日线")
+
+    rows: list[dict] = []
+    for bar in bars:
+        if not isinstance(bar, dict):
+            raise ValueError("输入日线必须包含日期、开高低收和成交量")
+        day = bar.get("date")
+        if not isinstance(day, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day) is None:
+            raise ValueError("输入日线日期必须为 YYYY-MM-DD")
+        trade_day = date.fromisoformat(day).strftime("%Y%m%d")
+        if rows and trade_day <= rows[-1]["trade_date"]:
+            raise ValueError("输入日线日期必须升序且唯一")
+
+        values = [bar.get(key) for key in ("open", "high", "low", "close", "volume")]
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in values):
+            raise ValueError(f"{day} 日线的开高低收和成交量必须为有限数字")
+        opening, high, low, close, volume = values
+        if not (0 < low <= min(opening, close) <= max(opening, close) <= high and volume >= 0):
+            raise ValueError(f"{day} 日线的价格区间或成交量无效")
+        prev_close = rows[-1]["close"] if rows else close
+        rows.append({
+            "ts_code": code, "trade_date": trade_day,
+            "open": opening, "high": high, "low": low, "close": close,
+            "vol": volume, "amount": 0, "pct_chg": round((close / prev_close - 1) * 100, 4),
+        })
+
+    with supplied_kline_snapshot(code, rows):
+        return review_codes([code], source)
 
 
 def review_codes(codes: list[str], source: str = "", now: datetime | None = None, trade_date: str = "") -> dict:
@@ -957,7 +2064,12 @@ def review_codes(codes: list[str], source: str = "", now: datetime | None = None
     不能拿昨天的卖出信号剔除今天才出现的信号。收盘后本地缺当天 K 线时用实时行情补一根，和报告口径一致。
     只读，不写任何文件；活跃市值只作背景。
     """
-    from modules.tdx_local_client import clear_today_overlay, to_symbol
+    from modules.tdx_local_client import clear_today_overlay, kline_snapshot, supplied_kline_read, to_symbol
+
+    if trade_date:
+        trade_date = datetime.strptime(trade_date.replace("-", ""), "%Y%m%d").strftime("%Y%m%d")
+    current_now = now or datetime.now()
+    historical = bool(trade_date and trade_date < current_now.strftime("%Y%m%d"))
 
     targets: list[str] = []
     seen: set[str] = set()
@@ -971,17 +2083,34 @@ def review_codes(codes: list[str], source: str = "", now: datetime | None = None
             targets.append(code)
     targets = targets[:REVIEW_LIMIT]
     # 收盘后补当天 K 线只对 A 股，且只对按代码段推断得出同一交易所的（行情接口按代码段取市场，
-    # 000001.SH 上证指数会被取成深市的 000001）；港股读本地同步的日线
+    # 000001.SH 上证指数会被取成深市的 000001）；单只股票无 source 的工作台诊断在交易日 09:30 起即允许补当日盘中/尾盘 K 线
     overlay_codes = [c.split(".")[0] for c in targets if not c.endswith(".HK") and to_symbol(c) == to_symbol(c.split(".")[0])]
-    overlay = prepare_today_overlay(overlay_codes, now) if overlay_codes else OverlayResult()
+    single_live = len(targets) == 1 and not source and not trade_date
+    intraday_live = single_live and current_now.weekday() < 5 and (9, 30) <= (current_now.hour, current_now.minute) < QUOTE_AFTER
+    off_hours_live = single_live and (current_now.weekday() >= 5 or (current_now.hour, current_now.minute) < (9, 30))
+    if not (overlay_codes and not historical):
+        overlay = OverlayResult()
+    elif intraday_live:
+        try:
+            overlay = prepare_today_overlay(overlay_codes, current_now, min_time=(9, 30))
+        except TypeError:
+            overlay = prepare_today_overlay(overlay_codes, now)
+    elif off_hours_live:
+        try:
+            overlay = prepare_today_overlay(overlay_codes, current_now, allow_prior_closed=True)
+        except TypeError:
+            overlay = prepare_today_overlay(overlay_codes, now)
+    else:
+        overlay = prepare_today_overlay(overlay_codes, now)
     items = []
     try:
         for code in targets:
-            view = analyze_view(code)
+            with kline_snapshot(trade_date if historical else ""):
+                view = analyze_view(code)
             hk = code.endswith(".HK")
-            stale = bool(trade_date) and not view.error and bool(view.as_of) and view.as_of < trade_date
+            stale = bool(trade_date) and not view.error and view.as_of != trade_date
             if stale:
-                status, reason = "stale", f"本地数据截至 {view.as_of}，早于选股日 {trade_date}，待复核"
+                status, reason = "stale", f"本地数据截至 {view.as_of or '未知'}，缺少选股日 {trade_date} 的日线，待复核"
             else:
                 reason = f"无法分析：{view.error}" if view.error else selection_exclusion(
                     view.name, view.sells, view.brick_action, view.red_bricks, view.macd_veto, view.close, view.yellow,
@@ -997,14 +2126,24 @@ def review_codes(codes: list[str], source: str = "", now: datetime | None = None
                 "reason": reason,
                 "reasons": buy_reasons(view, [source] if source else []) if status == "kept" else [],
                 "view": _view_dict(view),
-                "notes": HK_NOTES if hk else [],
+                "notes": (HK_CHART_NOTES if supplied_kline_read() else HK_NOTES) if hk else [],
             })
     finally:
         clear_today_overlay()
-    amv = amv_summary()
+    background_day = trade_date or (items[0]["view"]["as_of"] if len(items) == 1 else "")
+    amv = amv_summary(through=background_day) if background_day else amv_summary()
     if amv is not None:
         amv = {key: value for key, value in amv.items() if key != "series"}
-    return {"ok": True, "items": items, "amv": amv, "overlay_date": overlay.trade_date}
+    out: dict = {"ok": True, "items": items, "amv": amv, "overlay_date": overlay.trade_date}
+    if (
+        single_live
+        and overlay.trade_date
+        and overlay.trade_date == current_now.strftime("%Y%m%d")
+        and (current_now.hour, current_now.minute) < QUOTE_AFTER
+    ):
+        iso_day = f"{overlay.trade_date[:4]}-{overlay.trade_date[4:6]}-{overlay.trade_date[6:]}"
+        out["daily_bar"] = {"date": iso_day, "state": "forming"}
+    return out
 
 
 def collect_report(
@@ -1037,12 +2176,19 @@ def collect_report(
 
     # 当天行情补齐：本地整体落后时补选股范围内全部个股，否则只补落后的几只和持仓、红利组
     stocks = [s for s in client.get_stock_list() if s["market"] in DEFAULT_BOARDS and not s["is_st"]]
-    recent = (datetime.strptime(local_date, "%Y%m%d") - timedelta(days=STALE_DAYS)).strftime("%Y%m%d") if local_date else ""
+    anchor_day = min(today, datetime.strptime(local_date, "%Y%m%d").date()) if local_date else today
+    recent = (anchor_day - timedelta(days=STALE_DAYS)).strftime("%Y%m%d")
     active = [s for s in stocks if s["last_date"] >= recent]
     behind_local = business_days_behind(local_date, today) if local_date else 0
     lagging = [s["ts_code"].split(".")[0] for s in active if behind_local >= 1 or s["last_date"] < local_date]
     universe = list(dict.fromkeys(holdings + list(dividend) + lagging))
-    overlay = prepare_today_overlay(universe, now) if use_quotes else OverlayResult()
+    backfilled = today < now.date()
+    if backfilled:
+        overlay = (prepare_today_overlay(universe, datetime.combine(today, datetime.min.time()).replace(hour=17),
+                                         closing_day=today.strftime("%Y%m%d"))
+                   if use_quotes and behind_local >= 1 else OverlayResult())
+    else:
+        overlay = prepare_today_overlay(universe, now) if use_quotes else OverlayResult()
     data_date = max(local_date, overlay.trade_date)
 
     cache: dict[str, StockView] = {}
@@ -1080,33 +2226,109 @@ def collect_report(
                 white=v.white, green_before=v.green_before, new_low=v.new_low,
             )
             if reason:
-                dropped.append({"code": code, "name": v.name, "sources": names, "reason": reason})
+                dropped.append({"code": code, "name": v.name, "sources": names, "reason": reason, "as_of": v.as_of})
             else:
                 picks.append({**_view_dict(v), "sources": names, "reasons": buy_reasons(v, names)})
-        picks.sort(key=lambda p: (-len(p["sources"]), -p["b1_streak"], -p["b1_score"]))
+
+        # P1：Top-Down 板块宽度聚类、5 日 L2 主力资金与汪汪队（沪深300 ETF）穿透温度计
+        from modules.sector_breadth import (
+            compute_csi300_etf_thermometer,
+            compute_sector_breadth,
+            enrich_picks_with_sectors,
+        )
+
+        sector_breadth_full = compute_sector_breadth(
+            tdx_dir,
+            as_of=data_date,
+            pick_codes=[p["code"] for p in picks],
+        )
+        picks, pick_clusters = enrich_picks_with_sectors(picks, sector_breadth_full)
+        picks.sort(
+            key=lambda p: (
+                0 if not p.get("b1_flaws") else 1,
+                -len(p["sources"]),
+                -(p.get("sector_breadth_pct") if p.get("sector_breadth_pct") is not None else -1.0),
+                -p["b1_streak"],
+                -float(p.get("effective_b1_score", p["b1_score"])),
+            )
+        )
+        sector_breadth_out = {
+            "as_of": sector_breadth_full.get("as_of", data_date),
+            "total_sectors": sector_breadth_full.get("total_sectors", 0),
+            "sectors": sector_breadth_full.get("sectors", []),
+            "pick_clusters": pick_clusters,
+        }
+        csi300_thermometer = compute_csi300_etf_thermometer(tdx_dir, as_of=data_date)
+        etf_penetration = None
+        if os.environ.get("ZT_SKIP_ETF_PENETRATION") != "1":
+            try:
+                from modules.etf_penetration import update_and_get_penetration
+
+                etf_penetration = update_and_get_penetration(
+                    as_of=f"{today:%Y-%m-%d}",
+                    offline=bool(backfilled),
+                )
+            except Exception as e:
+                logger.warning("获取沪深 300 ETF 穿透率失败（已跳过）：%s", e)
+
+        from modules.formula_replay_hook import capture_gold_amounts
+
+        gold_amounts = capture_gold_amounts(data_dir, client, sources, data_date, today, now)
+        if gold_amounts is None and data_dir is not None:
+            existing_file = data_dir / f"{today:%Y-%m-%d}.json"
+            if existing_file.is_file():
+                try:
+                    prev_gold = json.loads(existing_file.read_text(encoding="utf-8")).get("gold_observation_amounts")
+                    if isinstance(prev_gold, dict) and prev_gold.get("date") == f"{today:%Y-%m-%d}":
+                        gold_amounts = prev_gold
+                except (OSError, ValueError):
+                    pass
 
         dividend_section = None
         if include_dividend:
             views = [view_of(c) for c in dividend]
             views = [v for v in views if not (v.name and "ST" in v.name.upper())]
             order = {"电力": 0, "银行": 1, "保险": 2}
-            b1 = sorted((v for v in views if v.b1_today and not v.error), key=lambda v: (order.get(v.industry, 9), -v.b1_streak, v.code))
+            view_dicts = [_view_dict(v) for v in views]
+            weekly_b1 = filter_dividend_weekly_b1(
+                [v for v in view_dicts if v.get("weekly_b1_today")],
+                today.strftime("%Y%m%d"),
+            )
+            weekly_b1.sort(key=lambda v: (order.get(v["industry"], 9), -int(v.get("weekly_b1_streak") or 0), v["code"]))
+            daily_b1_count = len(filter_dividend_b1([v for v in view_dicts if v.get("b1_today")], today.strftime("%Y%m%d")))
             dividend_section = {
                 "total": len(views),
                 "failed": sum(1 for v in views if v.error),
-                "b1": [_view_dict(v) for v in b1],
+                "white_above_yellow": True,
+                "timeframe": "weekly",
+                "daily_b1_count": daily_b1_count,
+                "b1": weekly_b1,
             }
         empty_follow_up: dict = {"entries": [], "summary": {}}
         follow_up = follow_up_section(load_history(data_dir, f"{today:%Y-%m-%d}")) if data_dir else empty_follow_up
     finally:
         clear_today_overlay()
 
-    amv = amv_summary()
+    amv = amv_summary(through=today.strftime("%Y%m%d")) if backfilled else amv_summary()
+    gate_level = (amv or {}).get("gate_level", "WAIT")
+    if gate_level != "OPEN":
+        from modules.risk_sizing import compute_kelly_position_cap
+
+        for p in picks:
+            stop_pct = abs(float((p.get("dual_stop") or {}).get("primary_stop_pct") or -7.0))
+            prev_k = p.get("kelly_sizing") or {}
+            p["kelly_sizing"] = compute_kelly_position_cap(
+                stop_loss_pct=stop_pct,
+                target_gain_pct=float(prev_k.get("target_gain_pct") or 15.0),
+                amv_gate_level=gate_level,
+                flaw_penalty=int(p.get("b1_flaw_penalty") or 0),
+            )
     as_of = sorted({v.as_of for v in cache.values() if v.as_of})
     report = {
         "date": f"{today:%Y-%m-%d}",
         "generated_at": f"{now:%Y-%m-%d %H:%M}",
         "data_date": data_date,
+        "backfilled": backfilled,
         "local_date": local_date,
         "behind_days": business_days_behind(data_date, today) if data_date else None,
         "stock_dates": [as_of[0], as_of[-1]] if as_of else [],
@@ -1119,6 +2341,9 @@ def collect_report(
         },
         "amv": amv,
         "amv_behind": bool(amv and data_date and amv["date"].replace("-", "") < data_date),
+        "csi300_thermometer": csi300_thermometer,
+        "etf_penetration": etf_penetration,
+        "sector_breadth": sector_breadth_out,
         "holdings": [_view_dict(v) for v in holding_views],
         "blocks": block_info,
         "selection": {
@@ -1130,37 +2355,104 @@ def collect_report(
         },
         "picks": picks,
         "dropped": dropped,
+        "gold_observation_amounts": gold_amounts,
         "dividend": dividend_section,
         "follow_up": follow_up,
         "rules": {
             "exclude": (f"近{SELL_LOOKBACK}日 S1/S2/S3、近{SELL_LOOKBACK}日红砖翻绿且不在白线之上（绿砖数满4块翻红且不创新低的除外）、"
                         "今日红砖翻绿、第4块红砖及以后、MACD一票否决、跌破黄线、ST"),
             "add": "持仓加仓只看 B1：今日有 B1 类买点即可加仓，连续几天一并标出",
-            "amv": "活跃市值只作背景，不否决选股和加仓",
+            "amv": "活跃市值空头区间（BEAR）触发硬闸门：自动清空工作台「今日选股」推送（报告内保留候选作前向样本）；多头区间叠加 MA10 与上影线预警",
         },
     }
     return report
 
 
-def write_report(out_dir: Path, sync_dsh: bool = True, amv_refresh: dict | None = None, **kwargs) -> Path:
+def picks_publish_error(report: dict) -> str:
+    """只有报告当天的完整选股结果可以更新工作台。"""
+    expected = report["date"].replace("-", "")
+    actual = report["data_date"]
+    if actual != expected:
+        return f"股票日线截至 {actual or '未知'}，报告交易日为 {expected}；保留上次名单"
+    selection = report["selection"]
+    blocks = report["blocks"]
+    if not blocks or not selection["scanned"] or selection["errors"] or any(not b["known"] for b in blocks):
+        return "选股公式未完整执行；保留上次名单"
+    if any(p["as_of"].replace("-", "") != expected for p in report["picks"]):
+        return "入选股缺少报告当天的日线；保留上次名单"
+    return ""
+
+
+def signal_report_valid(report: dict) -> bool:
+    """仅以信号日当天归档的完整扫描作前向样本；旧版本可没有工作台同步字段。"""
+    sync = report.get("dsh_sync")
+    if sync is not None and (not isinstance(sync, dict) or sync.get("ok") is not True):
+        return False
+    if report.get("generated_at") and str(report["generated_at"])[:10] != report.get("date"):
+        return False
+    try:
+        return not picks_publish_error(report)
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
+def write_report(
+    out_dir: Path,
+    sync_dsh: bool = True,
+    amv_refresh: dict | None = None,
+    allow_bear_sync: bool = False,
+    **kwargs,
+) -> Path:
     """生成当天报告：data/YYYY-MM-DD.json + YYYY-MM-DD.html，并刷新 index.html 指向最新一天。
 
     ``sync_dsh``：把入选名单交给工作台（写 report-picks.json，工作台一分钟内同步进「今日选股」分组）。
+    当活跃市值处于空头区间（BEAR）且 ``allow_bear_sync=False`` 时，硬闸门生效：清空 report-picks.json 推送，
+    防止熊市自动往工作台塞入大量选股标的。
     """
     from modules.daily_report_html import render_index, render_report
 
     data_dir = out_dir / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
-    report = collect_report(data_dir=data_dir, **kwargs)
+    from modules.tdx_local_client import kline_snapshot
+    target = kwargs.get("today")
+    if target and target < (kwargs.get("now") or datetime.now()).date():
+        with kline_snapshot(target.strftime("%Y%m%d")):
+            report = collect_report(data_dir=data_dir, **kwargs)
+        error = picks_publish_error(report)
+        skipped = [s for s in report["overlay"]["skipped"] if "停牌或无成交" not in s["reason"]]
+        applied = report["overlay"]["applied"]
+        too_many_skipped = len(skipped) > max(30, applied // 10) if applied > 0 else bool(skipped)
+        if error or too_many_skipped:
+            raise ValueError(error or f"{len(skipped)} 只缺少可核实的目标日收盘行情，首只 {skipped[0]['code']}")
+    else:
+        report = collect_report(data_dir=data_dir, **kwargs)
     if amv_refresh is not None:
         report["amv_refresh"] = amv_refresh
     if sync_dsh:
-        from modules.dsh_watchlist_sync import write_picks_file
+        from modules.dsh_watchlist_sync import SyncResult, write_picks_file
 
-        report["dsh_sync"] = asdict(write_picks_file(report["picks"], report["date"]))
+        error = picks_publish_error(report)
+        if error:
+            logger.warning("今日选股未发布：%s", error)
+            report["dsh_sync"] = asdict(SyncResult(error=error))
+        else:
+            amv_info = report.get("amv") or {}
+            bear_gated = (not allow_bear_sync) and amv_info.get("state") == "BEAR"
+            if bear_gated:
+                gate_reason = (
+                    f"活跃市值空头区间（第 {amv_info.get('days_in_state', 0)} 天），"
+                    "硬闸门已拦截自动推送并清空工作台「今日选股」"
+                )
+                logger.info("0AMV 硬闸门生效：%s", gate_reason)
+                report["dsh_sync"] = asdict(
+                    write_picks_file([], report["date"], gated=True, gate_reason=gate_reason)
+                )
+            else:
+                report["dsh_sync"] = asdict(write_picks_file(report["picks"], report["date"]))
     (data_dir / f"{report['date']}.json").write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
     days = report_days(data_dir)
     path = out_dir / f"{report['date']}.html"
     path.write_text(render_report(report, days), encoding="utf-8")
     (out_dir / "index.html").write_text(render_index(days), encoding="utf-8")
     return path
+

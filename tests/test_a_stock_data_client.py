@@ -532,9 +532,9 @@ class TestEastmoneyFundFlow:
 
     @patch("modules.a_stock_data_client._em_get")
     def test_120d_normal(self, mock_em_get):
-        """120 日日级：字段顺序 date/super/large/mid/small/main，SZ 代码 secid 前缀为 0."""
+        """120 日日级：字段顺序 date/main/small/mid/large/super（与分钟接口相同，main = large + super），SZ 代码 secid 前缀为 0."""
         payload = {
-            "data": {"klines": ["2026-07-23,60.0,50.0,30.0,-20.0,100.0", "2026-07-24,80.0,40.0,20.0,10.0,200.0"]}
+            "data": {"klines": ["2026-07-23,110.0,-20.0,30.0,50.0,60.0", "2026-07-24,120.0,10.0,20.0,40.0,80.0"]}
         }
         _mock_requests_get(mock_em_get, payload)
 
@@ -546,7 +546,8 @@ class TestEastmoneyFundFlow:
         assert rows[0]["large_net"] == 50.0
         assert rows[0]["mid_net"] == 30.0
         assert rows[0]["small_net"] == -20.0
-        assert rows[0]["main_net"] == 100.0
+        assert rows[0]["main_net"] == 110.0
+        assert rows[0]["main_net"] == rows[0]["large_net"] + rows[0]["super_net"]
 
     @patch("modules.a_stock_data_client._em_get")
     def test_120d_exception_returns_empty(self, mock_em_get):

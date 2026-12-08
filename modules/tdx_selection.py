@@ -70,7 +70,8 @@ def _scan_chunk(args: tuple[list[str], tuple[str, ...], str, str]) -> tuple[int,
     scanned = 0
     for code in codes:
         try:
-            rows = client.get_kline_dicts(code, days=LOOKBACK, basis=basis)
+            with tdx_local_client.kline_snapshot(trade_date):
+                rows = client.get_kline_dicts(code, days=LOOKBACK, basis=basis)
             if len(rows) < 30 or rows[-1]["trade_date"] != trade_date:
                 continue
             shares = float_shares_on(np.array([int(trade_date)]), client._float_events(code))
@@ -86,10 +87,12 @@ def _scan_chunk(args: tuple[list[str], tuple[str, ...], str, str]) -> tuple[int,
 
 
 def candidate_codes(client: TdxLocalClient, trade_date: str, boards: tuple[str, ...]) -> list[str]:
-    """范围内、最近 STALE_DAYS 天内有行情的个股（本地缺最新一根的靠当天补齐）。"""
+    """范围内、最近 STALE_DAYS 天内有行情的个股（本地缺最新几根的靠行情补齐）。"""
     from datetime import datetime, timedelta
 
-    cutoff = (datetime.strptime(trade_date, "%Y%m%d") - timedelta(days=STALE_DAYS)).strftime("%Y%m%d")
+    local_latest = client.latest_trade_date()
+    anchor = min(trade_date, local_latest) if local_latest else trade_date
+    cutoff = (datetime.strptime(anchor, "%Y%m%d") - timedelta(days=STALE_DAYS)).strftime("%Y%m%d")
     return [
         s["ts_code"].split(".")[0]
         for s in client.get_stock_list()

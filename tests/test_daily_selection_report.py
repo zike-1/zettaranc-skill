@@ -3,7 +3,7 @@
 import json
 import struct
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
@@ -30,6 +30,95 @@ from modules.daily_selection_report import (
     weekly_closes,
 )
 from modules.dsh_watchlist_sync import picks_payload, write_picks_file
+
+
+def test_dividend_b1_requires_signal_day_and_white_line_above_yellow():
+    eligible = {"as_of": "20261120", "b1_today": "B1", "white": 10.1, "yellow": 10, "close": 10.05}
+    results = [
+        eligible,
+        {**eligible, "white": 10},
+        {**eligible, "white": 9.9},
+        {**eligible, "yellow": 0},
+        {**eligible, "close": 9.95},  # 跌破黄线（如民生银行 close 3.42 < yellow 3.46）严格剔除
+        {**eligible, "sells": ["S3"]},  # 近5日有 S1/S2/S3 卖出信号严格剔除
+        {**eligible, "macd_veto": True},  # MACD 一票否决严格剔除
+        {**eligible, "brick_action": "止损"},  # 今日红砖翻绿严格剔除
+        {**eligible, "as_of": "20261119"},
+        {**eligible, "b1_today": ""},
+    ]
+    assert dsr.filter_dividend_b1(results, "20261120") == [eligible]
+
+
+def test_real_b1_signals_rejects_broken_yellow_line():
+    # 构造 130 根上涨后最后两天跌破黄线且 J<-10 的日线，验证破黄线绝不会误判为 B1
+    rows = []
+    for i in range(128):
+        px = 3.0 + i * 0.005
+        rows.append({
+            "trade_date": f"20260101" if i == 0 else f"{20260000 + i}",
+            "open": px,
+            "high": px + 0.03,
+            "low": px - 0.02,
+            "close": px + 0.01,
+            "vol": 100000.0,
+        })
+    # 最后两根大幅跌破 114 日均线（黄线约 ~3.45），使 J<-10 但收盘跌破黄线
+    for j_idx, close_px in enumerate((3.20, 3.18), start=128):
+        rows.append({
+            "trade_date": f"{20260000 + j_idx}",
+            "open": close_px + 0.05,
+            "high": close_px + 0.06,
+            "low": close_px - 0.01,
+            "close": close_px,
+            "vol": 40000.0,
+        })
+    hits = dsr.real_b1_signals("600016", rows)
+    assert f"{20260000 + 128}" not in hits
+    assert f"{20260000 + 129}" not in hits
+
+
+@pytest.mark.parametrize(
+    ("data_date", "scanned", "errors", "known", "stock_date", "published"),
+    [
+        ("20261109", 3047, 0, True, "20261109", False),
+        ("20261113", 0, 0, True, "", False),
+        ("20261113", 3047, 1, True, "20261113", False),
+        ("20261113", 3047, 0, False, "", False),
+        ("20261113", 3047, 0, True, "20261112", False),
+        ("20261113", 3047, 0, True, "20261113", True),
+        ("20261113", 3047, 0, True, "", True),
+    ],
+)
+def test_report_updates_workbench_only_for_valid_selection(
+    tmp_path, monkeypatch, data_date, scanned, errors, known, stock_date, published
+):
+    picks_path = tmp_path / "report-picks.json"
+    original = write_picks_file([{"code": "600795"}], "2026-11-10", path=picks_path)
+    assert original.ok
+    before = picks_path.read_bytes()
+    monkeypatch.setenv("DSH_REPORT_PICKS_FILE", str(picks_path))
+    day = "2026-11-13"
+    picks = [{"code": "600036", "as_of": stock_date}] if stock_date else []
+    report = {
+        "date": day,
+        "data_date": data_date,
+        "selection": {"scanned": scanned, "errors": errors},
+        "blocks": [{"known": known}],
+        "picks": picks,
+    }
+    monkeypatch.setattr(dsr, "collect_report", lambda **kwargs: report)
+    from modules import daily_report_html
+
+    monkeypatch.setattr(daily_report_html, "render_report", lambda *args: "report")
+    output = tmp_path / "reports"
+    dsr.write_report(output)
+    saved = json.loads((output / "data" / f"{day}.json").read_text(encoding="utf-8"))
+    assert saved["dsh_sync"]["ok"] is published
+    if published:
+        assert json.loads(picks_path.read_bytes()) == picks_payload(picks, day)
+    else:
+        assert "保留上次名单" in saved["dsh_sync"]["error"]
+        assert picks_path.read_bytes() == before
 
 
 def _cfg_record(name: str, code: str) -> bytes:
@@ -245,6 +334,25 @@ def test_latest_session_date_takes_newest_probe_quote():
     assert latest_session_date(lambda codes: quotes) == "20270104"
 
 
+def test_positions_when_white_is_below_yellow_and_when_close_touches_a_line():
+    assert dsr.line_position(401.60, 398.90, 417.58) == "白线上方、黄线下方"
+    assert dsr.line_position(10.0, 11, 10.0) == "收在黄线、白线下方"
+    assert dsr.line_position(10.0, 10.0, 10.0) == "收在白黄线上"
+    assert dsr.buy_reasons(dsr.StockView(code="600000", line="白黄之间"), []) == ["白黄之间"]
+
+
+def test_past_review_rejects_later_rows_without_requesting_live_quotes(monkeypatch):
+    def never_live(*args):
+        pytest.fail("历史复核不能使用当前快照")
+
+    monkeypatch.setattr(dsr, "prepare_today_overlay", never_live)
+    monkeypatch.setattr(dsr, "analyze_view", lambda code: dsr.StockView(code=code, as_of="20261119"))
+    monkeypatch.setattr(dsr, "amv_summary", lambda through: {"date": through})
+    response = dsr.review_codes(["600036.SH"], now=datetime(2026, 11, 21), trade_date="2026-11-13")
+    assert response["items"][0]["status"] == "stale"
+    assert response["amv"]["date"] == "20261113"
+
+
 def test_latest_session_date_is_unknown_when_quotes_fail():
     def unreachable(codes):
         raise OSError("timed out")
@@ -254,7 +362,8 @@ def test_latest_session_date_is_unknown_when_quotes_fail():
 
 def _report_json(data_dir, day, data_date, picks=()):
     data_dir.mkdir(parents=True, exist_ok=True)
-    payload = {"date": day, "data_date": data_date, "picks": [{"code": c, "name": c} for c in picks]}
+    payload = {"date": day, "data_date": data_date, "picks": [{"code": c, "name": c, "as_of": data_date} for c in picks],
+               "selection": {"scanned": 1200, "errors": 0}, "blocks": [{"known": True}], "dsh_sync": {"ok": True}}
     (data_dir / f"{day}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -262,10 +371,11 @@ def test_skip_only_when_no_new_session_and_its_report_exists(tmp_path):
     data = tmp_path / "data"
     _report_json(data, "2026-12-31", "20261231")
     holiday = date(2027, 1, 1)
-    assert "2026-12-31" in skip_reason(data, "20261231", holiday)
-    assert skip_reason(data, "20261231", date(2026, 12, 31)) == ""  # 今天就是交易日
+    assert "20261231" in skip_reason(data, "20261231", holiday)
+    assert "已成功发布" in skip_reason(data, "20261231", date(2026, 12, 31))
     assert skip_reason(data, "", holiday) == ""  # 查不到最近交易日
-    assert skip_reason(tmp_path / "none", "20261231", holiday) == ""  # 那天 20:00 没开机，还没有报告
+    assert skip_reason(tmp_path / "none", "20261231", holiday)
+    assert skip_reason(tmp_path / "none", "", date(2026, 11, 21)) == "周末休市"
 
 
 def test_follow_up_counts_each_data_date_once(tmp_path, monkeypatch):
@@ -286,11 +396,43 @@ def test_report_command_skips_before_opening_zhinanzhen(tmp_path, monkeypatch, c
         raise AssertionError("跳过时不该打开指南针，也不该生成报告")
 
     monkeypatch.setattr(dsr, "latest_session_date", lambda: "20261231")
-    monkeypatch.setattr(dsr, "skip_reason", lambda data_dir, session, today: "今天休市")
+    monkeypatch.setattr(dsr, "skip_reason", lambda data_dir, session, today, **kwargs: "今天休市")
     monkeypatch.setattr(dsr, "write_report", must_not_run)
     monkeypatch.setattr("modules.zhinanzhen_refresh.refresh_amv", must_not_run)
     cmd_report(build_parser().parse_args(["report", "--refresh-amv", "--skip-if-current", "--out", str(tmp_path)]))
     assert "跳过：今天休市" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_manual_regenerate_reads_back_today_even_if_already_published(tmp_path, monkeypatch, capsys, published):
+    import datetime as clock
+    from modules.cli import build_parser, cmd_report
+
+    class TradeDay(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 11, 19)
+
+    class AfterClose(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 11, 19, 18)
+
+    monkeypatch.setattr(clock, "date", TradeDay)
+    monkeypatch.setattr(clock, "datetime", AfterClose)
+    monkeypatch.setattr("modules.tdx_local_client.configured_root", lambda: None)
+    monkeypatch.setattr(dsr, "latest_session_date", lambda: "20261119")
+    monkeypatch.setattr(dsr, "report_for_session", lambda *args: True)
+
+    def generate(out, **kwargs):
+        (out / "data").mkdir()
+        (out / "data" / "2026-11-19.json").write_text(json.dumps({"dsh_sync": {"ok": published}}))
+        return out / "2026-11-19.html"
+
+    monkeypatch.setattr(dsr, "write_report", generate)
+    cmd_report(build_parser().parse_args(["report", "--regenerate-today", "--out", str(tmp_path)]))
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"state": "generated", "date": "2026-11-19", "published": published, "reason": ""}
 
 
 @dataclass
@@ -349,7 +491,7 @@ def test_review_codes_accepts_hong_kong_codes_as_reference(monkeypatch):
     seen = []
     monkeypatch.setattr(dsr, "analyze_view", lambda code, industry="": seen.append(code) or dsr.StockView(code=code, name=code, close=10, yellow=9))
     monkeypatch.setattr(dsr, "prepare_today_overlay", lambda codes, now=None: seen.append(("overlay", list(codes))) or dsr.OverlayResult())
-    monkeypatch.setattr(dsr, "amv_summary", lambda series_days=60: None)
+    monkeypatch.setattr(dsr, "amv_summary", lambda series_days=60, **kwargs: None)
     out = dsr.review_codes(["00700.HK", "600795.SH", "00700"])
     assert [i["code"] for i in out["items"]] == ["00700.HK", "600795.SH"]
     assert ("overlay", ["600795"]) in seen  # 港股不走 A 股行情补当天
@@ -376,7 +518,7 @@ def test_review_keeps_the_exchange_so_an_index_is_not_read_as_a_stock(monkeypatc
     seen = []
     monkeypatch.setattr(dsr, "analyze_view", lambda code, industry="": seen.append(code) or dsr.StockView(code=code, name=code, close=10, yellow=9))
     monkeypatch.setattr(dsr, "prepare_today_overlay", lambda codes, now=None: seen.append(("overlay", list(codes))) or dsr.OverlayResult())
-    monkeypatch.setattr(dsr, "amv_summary", lambda series_days=60: None)
+    monkeypatch.setattr(dsr, "amv_summary", lambda series_days=60, **kwargs: None)
     out = dsr.review_codes(["000001.SH", "000001.SZ"])
     assert [i["code"] for i in out["items"]] == ["000001.SH", "000001.SZ"]
     assert "000001.SH" in seen and ("overlay", ["000001"]) in seen  # 只有能按代码段推断对的 000001.SZ 补当天
@@ -386,7 +528,7 @@ def test_review_marks_stale_local_data_as_pending_not_dropped(monkeypatch):
     """盘中通达信按当天选出、本地日线还在昨天：标待复核，不拿昨天的卖出信号剔除"""
     monkeypatch.setattr(dsr, "analyze_view", lambda code, industry="": dsr.StockView(code=code, name="x", as_of="20261103", sells=["S1"], close=10, yellow=9))
     monkeypatch.setattr(dsr, "prepare_today_overlay", lambda codes, now=None: dsr.OverlayResult())
-    monkeypatch.setattr(dsr, "amv_summary", lambda series_days=60: None)
+    monkeypatch.setattr(dsr, "amv_summary", lambda series_days=60, **kwargs: None)
     item = dsr.review_codes(["600795.SH"], trade_date="20261104")["items"][0]
     assert item["status"] == "stale" and not item["kept"] and "待复核" in item["reason"]
     item = dsr.review_codes(["600795.SH"], trade_date="20261103")["items"][0]
@@ -404,3 +546,77 @@ def test_follow_up_ends_on_the_market_calendar_day_for_a_suspended_stock():
     calendar = ["20261102", "20261103", "20261104", "20261105", "20261106", "20261109"]
     rows = [{"trade_date": d, "close": c} for d, c in [("20261102", 10), ("20261103", 11), ("20261110", 15)]]  # 11-04 起停牌
     assert follow_up_returns(rows, "20261102", (2, 5), calendar=calendar) == {2: 10.0, 5: 10.0}
+
+
+def test_multiday_overlay_rescues_four_day_tdx_gap(monkeypatch, tmp_path):
+    import numpy as np
+    from modules import tdx_local_client as tdx
+
+    class FakeClient:
+        def __init__(self, root):
+            pass
+
+        def raw_series(self, code):
+            if code == "000001.SH":
+                return None
+            return {"date": np.array([20261130]), "close": np.array([10.0])}
+
+        def _events(self):
+            return {}
+
+    monkeypatch.setattr(tdx, "configured_root", lambda: tmp_path)
+    monkeypatch.setattr(tdx, "TdxLocalClient", FakeClient)
+    monkeypatch.setattr(dsr, "quote_sources", lambda: [("腾讯", lambda batch: {
+        "600519": {"quote_time": "20261204150500", "price": 10.8, "last_close": 10.5, "open": 10.6,
+                   "high": 10.9, "low": 10.5, "volume_lots": 1000, "amount_wan": 1080.0},
+    })])
+    tail_bars = [
+        {"trade_date": d, "open": 10.1, "high": 10.3, "low": 10.0, "close": 10.2 + i * 0.2,
+         "volume_shares": 100_000.0, "amount_yuan": 1_020_000.0}
+        for i, d in enumerate(("20261201", "20261202", "20261203", "20261204"))
+    ]
+    monkeypatch.setattr(dsr, "fill_multiday_bars", lambda targets, limit, closing_day="": (
+        {"600519": tail_bars}, {"行情主站多日": 1}, {}, ""
+    ))
+    try:
+        res = dsr.prepare_today_overlay(["600519"], datetime(2026, 12, 4, 17, 10))
+        assert res.applied == 1
+        assert res.trade_date == "20261204"
+        assert res.skipped == []
+        assert len(tdx._today_overlay["sh600519"]) == 4
+    finally:
+        tdx.clear_today_overlay()
+
+
+def test_weekend_manual_regenerate_refreshes_latest_friday_even_when_published(tmp_path, monkeypatch, capsys):
+    import datetime as clock
+    from modules.cli import build_parser, cmd_report
+
+    class Saturday(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 12, 5)
+
+    class SaturdayNoon(datetime):
+        @classmethod
+        def now(cls):
+            return cls(2026, 12, 5, 14, 0)
+
+    monkeypatch.setattr(clock, "date", Saturday)
+    monkeypatch.setattr(clock, "datetime", SaturdayNoon)
+    monkeypatch.setattr("modules.tdx_local_client.configured_root", lambda: None)
+    monkeypatch.setattr(dsr, "latest_session_date", lambda: "20261204")
+    monkeypatch.setattr(dsr, "report_for_session", lambda *args: "2026-12-04")
+    monkeypatch.setattr("modules.zhinanzhen_refresh.refresh_amv", lambda *a, **kw: _FakeRefresh())
+
+    def generate(out, **kwargs):
+        assert kwargs.get("today") == date(2026, 12, 4)
+        (out / "data").mkdir(exist_ok=True)
+        (out / "data" / "2026-12-04.json").write_text(json.dumps({"dsh_sync": {"ok": True}}), encoding="utf-8")
+        return out / "2026-12-04.html"
+
+    monkeypatch.setattr(dsr, "write_report", generate)
+    cmd_report(build_parser().parse_args(["report", "--regenerate-today", "--out", str(tmp_path)]))
+    result = json.loads(capsys.readouterr().out)
+    assert result == {"state": "generated", "date": "2026-12-04", "published": True, "reason": ""}
+

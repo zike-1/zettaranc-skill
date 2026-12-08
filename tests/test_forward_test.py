@@ -38,16 +38,22 @@ def _report(data_dir, name, data_date, picks, dropped=()):
     data_dir.mkdir(parents=True, exist_ok=True)
     (data_dir / f"{name}.json").write_text(json.dumps({
         "date": name, "data_date": data_date,
-        "picks": [{"code": c, "name": c, "sources": ["我的B1"]} for c in picks],
+        "selection": {"scanned": 100, "errors": 0}, "blocks": [{"known": True}],
+        "picks": [{"code": c, "name": c, "as_of": data_date, "sources": ["我的B1"]} for c in picks],
         "dropped": [{"code": c, "name": c, "reason": "x"} for c in dropped],
     }), encoding="utf-8")
 
 
 def test_load_reports_keeps_one_per_data_date(tmp_path):
     _report(tmp_path, "2026-11-02", "20261102", ["A"])
-    _report(tmp_path, "2026-11-03", "20261102", ["B"])  # 休市日多出的一份，以后生成的为准
+    _report(tmp_path, "2026-11-03", "20261102", ["B"])  # 日期不一致不能覆盖原交易日
     reports = load_reports(tmp_path)
-    assert [r["data_date"] for r in reports] == ["20261102"] and reports[0]["picks"][0]["code"] == "B"
+    assert [r["data_date"] for r in reports] == ["20261102"] and reports[0]["picks"][0]["code"] == "A"
+    p = tmp_path / "2026-11-02.json"
+    report = json.loads(p.read_text())
+    report["dsh_sync"] = {"ok": False}
+    p.write_text(json.dumps(report))
+    assert load_reports(tmp_path) == []
 
 
 def test_forward_test_compares_picks_with_same_day_universe(tmp_path, monkeypatch):

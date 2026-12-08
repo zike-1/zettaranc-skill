@@ -263,30 +263,109 @@ def cmd_monitor(args) -> None:
 
 
 def _cmd_market_amv(args) -> None:
-    """活跃市值多空状态。"""
+    """活跃市值多空状态（含 MA10、自身黄白双线、上影预警与硬闸门等级）。"""
     from dataclasses import asdict
 
-    from modules.active_market_value import current_market_state, next_day_triggers
+    from modules.active_market_value import (
+        amv_technical_snapshot,
+        load_active_market_value,
+        market_states,
+        next_day_triggers,
+    )
 
-    state = current_market_state()
-    if state is None:
+    try:
+        points = load_active_market_value()
+        states = market_states(points)
+    except (OSError, ValueError):
+        points, states = [], []
+    if not states:
         error("没有活跃市值数据：请配置 ZHINANZHEN_DATA_DIR", as_json=bool(getattr(args, "json", False)))
+    state = states[-1]
     triggers = next_day_triggers(state)
+    snap = amv_technical_snapshot(points, states) or {}
+    snap_public = {k: v for k, v in snap.items() if k != "series_metrics"}
     if getattr(args, "json", False):
-        json_output({**asdict(state), "can_open": state.state == "BULL", **triggers})
+        json_output({**asdict(state), "can_open": state.state == "BULL", **triggers, **snap_public})
         return
     label = {"BULL": "多头", "BEAR": "空头", "UNKNOWN": "未确认"}[state.state]
-    print(f"活跃市值 {state.date}：{label}（自 {state.since} 起），当日 {state.pct_chg:+.2f}%，两日合计 {state.two_day_sum:+.2f}%")
+    print(
+        f"活跃市值 {state.date}：{label}（第 {snap.get('days_in_state', 1)} 天，自 {state.since} 起），"
+        f"当日 {state.pct_chg:+.2f}%，两日合计 {state.two_day_sum:+.2f}%"
+    )
+    if snap.get("ma10"):
+        ma_label = "站上MA10" if snap.get("above_ma10") else "MA10下方"
+        print(
+            f"技术位置：{ma_label}（MA10={snap['ma10']:,.2f}，偏离 {snap.get('dist_ma10_pct', 0.0):+.2f}%）"
+            f" · 0AMV双线：{snap.get('line_position', '数据不足')}"
+        )
+    if snap.get("gate_hint"):
+        print(f"闸门等级 [{snap.get('gate_level', 'WAIT')}]：{snap['gate_hint']}")
+    for warn in snap.get("warnings", []):
+        print(f"⚠ {warn}")
     if triggers["next_day_bull_at"] is not None:
         print(f"下一交易日单日 ≥{triggers['next_day_bull_at']:+.2f}% 转多")
     if triggers["next_day_bear_at"] is not None:
         print(f"下一交易日单日 ≤{triggers['next_day_bear_at']:+.2f}% 转空")
 
 
+def _cmd_market_breadth(args) -> None:
+    """Top-Down 主线板块宽度与汪汪队（沪深 300 ETF）穿透率/量能温度计。"""
+    from modules.etf_penetration import update_and_get_penetration
+    from modules.sector_breadth import compute_csi300_etf_thermometer, compute_sector_breadth
+    from modules.tdx_local_client import configured_root
+
+    root = configured_root()
+    if root is None:
+        error("未配置通达信目录 TDX_DIR", as_json=bool(getattr(args, "json", False)))
+    as_of = str(getattr(args, "date", "") or "").replace("-", "")
+    top_n = int(getattr(args, "top", 12) or 12)
+    breadth = compute_sector_breadth(root, as_of=as_of, top_n=top_n)
+    thermo = compute_csi300_etf_thermometer(root, as_of=as_of)
+    as_of_dash = f"{as_of[:4]}-{as_of[4:6]}-{as_of[6:8]}" if len(as_of) == 8 else None
+    penetration = update_and_get_penetration(as_of=as_of_dash)
+    payload = {
+        "as_of": breadth.get("as_of", as_of),
+        "total_sectors": breadth.get("total_sectors", 0),
+        "sectors": breadth.get("sectors", []),
+        "csi300_thermometer": thermo,
+        "etf_penetration": penetration,
+    }
+    if getattr(args, "json", False):
+        json_output(payload)
+        return
+    if penetration:
+        d1 = f" (日 {penetration['delta_pct']:+.2f}pct)" if penetration.get("delta_pct") is not None else ""
+        print(
+            f"【沪深300 ETF 穿透率 (T+1 · {penetration['trade_date']})】"
+            f"{penetration['penetration_pct']:.2f}%{d1} · {penetration['status']} · "
+            f"{penetration['etf_count']}只300ETF合计 {penetration['etf_total_aum_yi']:,.0f}亿 / "
+            f"自由流通 {penetration['index_free_float_yi']/1e4:.2f}万亿（924峰值 {penetration['benchmark_924_pct']:.1f}%）"
+        )
+        print(f"  {penetration['hint']}")
+    if thermo:
+        print(
+            f"【汪汪队量能温度计】{thermo['status']} · 四大300ETF合计 {thermo['today_amount_yi']:.1f}亿"
+            f"（20日均量 {thermo['vol_ratio']:.2f}x，3日均 {thermo['vol_ratio_3d']:.2f}x）"
+        )
+        print(f"  {thermo['hint']}")
+    print(f"\n【Top-Down 板块多头宽度 Top {len(payload['sectors'])} / {payload['total_sectors']}】")
+    for s in payload["sectors"]:
+        mf = f"{s['mf_5d_net_yi']:+.1f}亿" if s.get("mf_5d_net_yi") is not None else "—"
+        leaders = "、".join(l["name"] for l in (s.get("leaders") or [])[:2])
+        print(
+            f"  {s['industry_name']:<8} [{s['tier']}] 宽度 {s['white_above_yellow_ratio']:5.1f}% "
+            f"({s['bull_count']:>3}/{s['member_count']:<3}) · 5日主力 {mf:>8} · 中军: {leaders}"
+        )
+
+
 def cmd_market_timing(args) -> None:
     """市场择时指标命令。"""
-    if getattr(args, "market_sub", "timing") == "amv":
+    sub = getattr(args, "market_sub", "timing")
+    if sub == "amv":
         _cmd_market_amv(args)
+        return
+    if sub == "breadth":
+        _cmd_market_breadth(args)
         return
 
     from modules.market_timing import compute_market_timing, format_market_timing

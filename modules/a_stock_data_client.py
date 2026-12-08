@@ -485,12 +485,13 @@ def stock_fund_flow_120d(code: str) -> list[dict]:
         if len(parts) >= 6:
             rows.append(
                 {
+                    # 东财字段顺序 f51..f56：日期、主力、小单、中单、大单、超大单（主力 = 大单 + 超大单）
                     "date": parts[0],
-                    "super_net": float(parts[1]),
-                    "large_net": float(parts[2]),
+                    "main_net": float(parts[1]),
+                    "small_net": float(parts[2]),
                     "mid_net": float(parts[3]),
-                    "small_net": float(parts[4]),
-                    "main_net": float(parts[5]),
+                    "large_net": float(parts[4]),
+                    "super_net": float(parts[5]),
                 }
             )
     return rows

@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Z哥量化工具 CLI 入口（v4.3+ slim 布局）
 
 本文件只负责：
@@ -247,7 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_report.add_argument("--no-quotes", action="store_true", help="本地缺当天 K 线时不用实时行情补")
     p_report.add_argument("--no-sync", action="store_true", help="不同步到工作台「今日选股」分组")
     p_report.add_argument("--refresh-amv", action="store_true", help="先打开指南针更新活跃市值，更新完正常退出")
-    p_report.add_argument("--skip-if-current", action="store_true", help="今天休市（或还没开盘）且最近一个交易日的报告已生成时跳过；任务计划用")
+    p_report.add_argument("--skip-if-current", action="store_true", help="任务计划：仅在确认当日收盘且当日名单尚未发布时生成")
+    p_report.add_argument("--regenerate-today", action="store_true", help="工作台：补最近漏报的已收盘交易日，输出 JSON")
 
     # ── tq-formulas / tq-select：用通达信自己的公式引擎（需要通达信开着）──
     subparsers.add_parser("tq-formulas", help="列出通达信里的自定义条件选股公式（JSON）")
@@ -260,11 +261,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev = subparsers.add_parser("review", help="按每日报告的规则复核几只股票：留下/剔除、原因、要点（JSON）")
     p_rev.add_argument("--codes", required=True, help="股票代码，逗号分隔，如 600795.SH,002541")
     p_rev.add_argument("--source", default="", help="选出它们的公式名，写进买入理由")
-    p_rev.add_argument("--date", default="", help="选股日 YYYYMMDD：本地数据早于它的标「待复核」，不参与剔除")
+    review_input = p_rev.add_mutually_exclusive_group()
+    review_input.add_argument("--date", default="", help="选股日 YYYYMMDD：本地数据早于它的标「待复核」，不参与剔除")
+    review_input.add_argument("--bars-stdin", action="store_true", help="当前单只港股诊断：从标准输入读取图表日线 JSON")
 
     # ── forward-test：每日报告入选股的前向检验（对比同日随机基准，只读）──
     p_fwd = subparsers.add_parser("forward-test", help="前向检验：入选后 5/10 日表现对比同日随机基准与上证（JSON）")
     p_fwd.add_argument("--out", default="", help="报告目录（默认 .env 的 REPORT_OUT_DIR）")
+
+    # ── moneyflow：东财资金流向本地存档 ──
+    p_mf = subparsers.add_parser("moneyflow", help="东财资金流向存档：snapshot 存全市场当天、backfill 回补 120 日、status")
+    p_mf.add_argument("action", choices=["snapshot", "backfill", "status"])
+    p_mf.add_argument("--allow-intraday", action="store_true", help="snapshot：收盘前也存（标 clist_intraday）")
+    p_mf.add_argument("--codes", default="", help="backfill：只补这些代码，逗号分隔；默认用存档里最近一天的全部代码")
 
     # ── amv-refresh ──
     p_amv = subparsers.add_parser("amv-refresh", help="打开指南针更新活跃市值（0AMV），更新完正常退出")
@@ -275,6 +284,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_market_sub = p_market.add_subparsers(dest="market_sub", required=True)
     p_market_amv = p_market_sub.add_parser("amv", help="活跃市值多空状态（SOP 第一步择时）")
     p_market_amv.add_argument("--json", action="store_true", help="JSON输出")
+    p_market_breadth = p_market_sub.add_parser("breadth", help="Top-Down 主线板块宽度 + 汪汪队（沪深300 ETF）穿透温度计")
+    p_market_breadth.add_argument("--date", default="", help="截至交易日 YYYYMMDD，默认最新")
+    p_market_breadth.add_argument("--top", type=int, default=12, help="展示前 N 个板块（默认 12）")
+    p_market_breadth.add_argument("--json", action="store_true", help="JSON输出")
     p_market_timing = p_market_sub.add_parser("timing", help="计算市场择时指标")
     p_market_timing.add_argument("--date", default=None, help="交易日 YYYYMMDD，默认最新")
     p_market_timing.add_argument("--index", default="000001.SH", help="大盘指数代码")
@@ -287,6 +300,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_monitor.add_argument("--days", type=int, default=30, help="同步 K 线回溯天数")
     p_monitor.add_argument("--no-push", action="store_true", help="关闭推送通知")
     p_monitor.add_argument("--json", action="store_true", help="JSON输出")
+
+    # ── preclose：14:35 尾盘盘中巡检（只读）──
+    p_pre = subparsers.add_parser("preclose", help="14:35 尾盘巡检：实时补齐当天K线，分级输出止损/放飞/尾盘B1与仓位上限")
+    p_pre.add_argument("--codes", default="", help="逗号分隔的股票代码（默认读取 DSH 持仓+自选）")
+    p_pre.add_argument("--force", action="store_true", help="忽略周末/开盘前时间检查，强制执行")
+    p_pre.add_argument("--push", action="store_true", help="有紧急信号时通过飞书/PushPlus 推送")
+    p_pre.add_argument("--json", action="store_true", help="JSON输出")
 
     # ── simulate ──
     p_sim = subparsers.add_parser("simulate", help="端到端交易模拟回测（择时+选股+仓位+卖出）")
@@ -385,41 +405,127 @@ def _argparse_error_message(parser: argparse.ArgumentParser, argv: list[str]) ->
     return "命令行参数错误"
 
 
-def cmd_report(args) -> None:
+def cmd_report(args) -> int | None:
+    from pathlib import Path
+
+    out_dir = Path(args.out or os.environ.get("REPORT_OUT_DIR", "").strip() or "reports")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Scheduled runs and button clicks share an OS lock, released on process exit.
+    with (out_dir / ".generation.lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError):
+            _report_skip(args, "已有日报正在生成")
+            return
+        result = _generate_report(args, out_dir)
+        if not args.no_sync:
+            from .formula_replay_hook import refresh_formula_replay
+
+            refresh_formula_replay(out_dir)
+        return result
+
+
+def _report_skip(args, reason):
+    if args.regenerate_today:
+        _print_json({"state": "skipped", "reason": reason})
+    else:
+        print(f"跳过：{reason}")
+
+
+def _generate_report(args, out_dir) -> int | None:
     """生成每日选股报告，写到 ``<out>/YYYY-MM-DD.html``，并把路径打印出来。"""
-    from datetime import date
+    from datetime import date, datetime
     from pathlib import Path
 
     from . import daily_selection_report as dsr
 
     blocks = tuple(name.strip() for name in args.blocks.split(",") if name.strip()) or None
-    out_dir = Path(args.out or os.environ.get("REPORT_OUT_DIR", "").strip() or "reports")
-    session = dsr.latest_session_date() if args.skip_if_current or args.refresh_amv else ""
-    if args.skip_if_current:
-        reason = dsr.skip_reason(out_dir / "data", session, date.today())
-        if reason:
-            print(f"跳过：{reason}")
+    today = date.today()
+    session = ""
+    latest_closed = ""
+    if args.regenerate_today:
+        from .tdx_local_client import TdxLocalClient, configured_root
+        root = configured_root()
+        calendar = TdxLocalClient(root).trade_dates() if root else []
+        quote_day = dsr.latest_session_date()
+        if calendar and quote_day and calendar[-1] < quote_day:
+            calendar = sorted({*calendar, *dsr.recent_index_trade_dates()})
+        session, latest_closed = dsr.manual_session(out_dir / "data", datetime.now(), calendar, quote_day)
+        if latest_closed:
+            session = latest_closed
+        if not session:
+            _report_skip(args, "无法核实已收盘交易日")
             return
+        today = datetime.strptime(session, "%Y%m%d").date()
+    elif args.skip_if_current:
+        from .tdx_local_client import TdxLocalClient, configured_root
+
+        reason = dsr.skip_reason(out_dir / "data", "", today, skip_published=True)
+        if reason:
+            _report_skip(args, reason)
+            return
+        now = datetime.now()
+        if (now.hour, now.minute) < dsr.QUOTE_AFTER:
+            _report_skip(args, "等收盘后再生成日报")
+            return
+        root = configured_root()
+        expected = today.strftime("%Y%m%d")
+        session = expected if root is not None and TdxLocalClient(root).latest_trade_date() == expected else dsr.latest_session_date()
+        reason = dsr.skip_reason(out_dir / "data", session, today, skip_published=True)
+        if reason:
+            _report_skip(args, reason)
+            return
+        if not session:
+            print("无法核实当天交易日，稍后重试")
+            return 1
+    elif args.refresh_amv:
+        session = dsr.latest_session_date()
     amv_refresh = None
-    if args.refresh_amv:
+    manual_backfill = args.regenerate_today and today < date.today()
+    if args.refresh_amv or manual_backfill:
         from dataclasses import asdict
 
         from .zhinanzhen_refresh import refresh_amv
 
         # 等最近一个交易日的活跃市值：休市日、开盘前补跑时不去等今天这份不存在的数据
         target = f"{session[:4]}-{session[4:6]}-{session[6:]}" if session else f"{date.today():%Y-%m-%d}"
-        result = refresh_amv(target)
+        result = (refresh_amv(target, wait_seconds=3, background_only=True) if manual_backfill else refresh_amv(target))
         amv_refresh = {**asdict(result), "updated": result.updated}
-        print(f"活跃市值 {result.before} → {result.after}" + (f"（{result.error}）" if result.error else ""))
-    path = dsr.write_report(
-        out_dir,
-        amv_refresh=amv_refresh,
-        sync_dsh=not args.no_sync,
-        blocks=blocks,
-        include_dividend=not args.no_dividend,
-        use_quotes=not args.no_quotes,
-    )
+        if not args.regenerate_today:
+            print(f"活跃市值 {result.before} → {result.after}" + (f"（{result.error}）" if result.error else ""))
+    archive_only = args.regenerate_today and (session != latest_closed or
+                    (session < date.today().strftime("%Y%m%d") and not quote_day))
+    try:
+        path = dsr.write_report(
+            out_dir,
+            **({"today": today, "use_tq": today == date.today()} if args.regenerate_today else {}),
+            amv_refresh=amv_refresh,
+            sync_dsh=not args.no_sync and not archive_only,
+            blocks=blocks,
+            include_dividend=not args.no_dividend,
+            use_quotes=not args.no_quotes,
+        )
+    except ValueError as exc:
+        if not args.regenerate_today:
+            raise
+        _report_skip(args, str(exc))
+        return
+    if args.regenerate_today:
+        report = json.loads((out_dir / "data" / (today.isoformat() + ".json")).read_text(encoding="utf-8"))
+        sync = report.get("dsh_sync") or {}
+        _print_json({"state": "generated", "date": today.isoformat(), "published": sync.get("ok") is True,
+                     "reason": "历史日报已归档" if archive_only else sync.get("error", "")})
+        return
     print(path)
+    if args.skip_if_current and not args.no_sync and not dsr.report_for_session(out_dir / "data", session):
+        print("当日名单尚未发布，稍后重试")
+        return 1
 
 
 def _print_json(payload) -> None:
@@ -427,6 +533,39 @@ def _print_json(payload) -> None:
 
     sys.stdout.reconfigure(encoding="utf-8")
     print(json.dumps(payload, ensure_ascii=False))
+
+
+def cmd_moneyflow(args) -> int:
+    """东财资金流向存档。snapshot 失败（没存上）返回 1，给计划任务日志看。"""
+    import json
+
+    from . import em_moneyflow as em
+
+    if args.action == "status":
+        print(json.dumps(em.status(), ensure_ascii=False, indent=1))
+        return 0
+    if args.action == "snapshot":
+        r = em.snapshot(allow_intraday=args.allow_intraday)
+        print(f"资金流存档：交易日 {r.trade_date} 行情时间 {r.quote_time} 共 {r.total} 只，存 {r.saved}，"
+              f"缺字段 {r.skipped_missing}，主力≠大+超大 {r.skipped_mismatch}" + (f"；{r.error}" if r.error else ""))
+        return 0 if r.saved else 1
+    conn = em.connect()
+    try:
+        codes = [c.strip()[:6] for c in args.codes.split(",") if c.strip()]
+        if not codes:
+            row = conn.execute("SELECT MAX(trade_date) FROM em_moneyflow WHERE source LIKE 'clist%'").fetchone()
+            if not row or row[0] is None:
+                r = em.snapshot(conn=conn, allow_intraday=True)
+                print(f"先存一份全市场名单：{r.saved} 只" + (f"（{r.error}）" if r.error else ""))
+                row = conn.execute("SELECT MAX(trade_date) FROM em_moneyflow").fetchone()
+            codes = [c for (c,) in conn.execute(
+                "SELECT code FROM em_moneyflow WHERE trade_date=? ORDER BY code", (row[0],)).fetchall()]
+        stats = em.backfill(codes, conn=conn)
+    finally:
+        conn.close()
+    print(f"回补完成：{stats['codes']} 只，成功 {stats['ok']}，无数据 {stats['empty']}，失败 {len(stats['failed'])}，"
+          f"新增 {stats['rows']} 行" + (f"；失败代码 {','.join(stats['failed'][:30])}" if stats["failed"] else ""))
+    return 0
 
 
 def cmd_tq_formulas(args) -> None:
@@ -465,10 +604,31 @@ def cmd_tq_select(args) -> None:
 
 def cmd_review(args) -> None:
     """按每日报告的规则复核几只股票，输出一行 JSON。"""
-    from .daily_selection_report import review_codes
+    from .daily_selection_report import review_codes, review_hk_bars
 
+    codes = [c for c in args.codes.split(",") if c.strip()]
+    source = args.source.strip()
+    if args.bars_stdin:
+        _print_json(review_hk_bars(codes, source, json.load(sys.stdin.buffer)))
+        return
     date = args.date.strip() if len(args.date.strip()) == 8 and args.date.strip().isdigit() else ""
-    _print_json(review_codes([c for c in args.codes.split(",") if c.strip()], args.source.strip(), trade_date=date))
+    _print_json(review_codes(codes, source, trade_date=date))
+
+
+def cmd_preclose(args) -> None:
+    """14:35 尾盘巡检：实时补齐当天 K 线，对持仓和自选分级输出止损/放飞/B1 指令（严格只读）。"""
+    from .preclose_check import format_preclose_markdown, run_preclose_check
+
+    codes = [c.strip() for c in str(getattr(args, "codes", "") or "").split(",") if c.strip()] or None
+    res = run_preclose_check(
+        codes=codes,
+        force=bool(getattr(args, "force", False)),
+        push=bool(getattr(args, "push", False)),
+    )
+    if getattr(args, "json", False):
+        _print_json(res)
+        return
+    print(format_preclose_markdown(res))
 
 
 def cmd_forward_test(args) -> None:
@@ -548,12 +708,14 @@ def main() -> None:
         "review": cmd_review,
         "forward-test": cmd_forward_test,
         "amv-refresh": cmd_amv_refresh,
+        "moneyflow": cmd_moneyflow,
         "tq-formulas": cmd_tq_formulas,
         "tq-select": cmd_tq_select,
         "market": cmd_market_timing,
         "track": cmd_track,
         "self-optimize": cmd_self_optimize,
         "monitor": cmd_monitor,
+        "preclose": cmd_preclose,
         "simulate": cmd_simulate,
         "verify": cmd_verify_v10,
     }
@@ -567,7 +729,8 @@ def main() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
 
     try:
-        _ensure_database()
+        if not (args.command == "review" and args.bars_stdin):
+            _ensure_database()
         # handler 的返回值是进程退出码。多数 handler 返回 None（等价 0），
         # 但 cmd_verify_v10 / cmd_self_optimize 会返回非 0——以前这里丢弃返回值，
         # 参数错误或未知 action 时进程仍退 0，宿主脚本会误判成功。
@@ -586,3 +749,5 @@ def main() -> None:
 if __name__ == "__main__":
     disable_proxy()
     main()
+
+

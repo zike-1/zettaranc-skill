@@ -43,7 +43,6 @@ h2 .count{font-size:13px;color:var(--muted);font-weight:400}
 .bull{color:var(--up);background:var(--up-bg)}.bear{color:var(--down);background:var(--down-bg)}
 .unknown{color:var(--muted);background:var(--soft)}
 .amv .meta{margin-top:8px;color:var(--muted);font-size:13px}
-.amv .next{font-size:14px;margin-bottom:6px}
 .amv svg{width:100%;height:84px;display:block}
 .amv svg.kline{height:150px;border-radius:6px}
 .up{color:var(--up)}.down{color:var(--down)}.muted{color:var(--muted)}
@@ -114,7 +113,8 @@ def _ymd(text: str) -> str:
 
 
 def _amv_kline(series: list[dict]) -> str:
-    """活跃市值日 K 线（2026-11-05）：红涨绿跌的蜡烛，背景按当天多空状态铺浅红 / 浅绿。
+    """活跃市值日 K 线（2026-11-05）：红涨绿跌的蜡烛，背景按当天多空状态铺浅红 / 浅绿，
+    并叠加 MA10（虚线）与 0AMV 自身黄白双线（若有数据）。
 
     旧报告的 series 只有收盘价，退回折线（_sparkline）。
     """
@@ -122,8 +122,11 @@ def _amv_kline(series: list[dict]) -> str:
     if len(points) < 2 or len(points) < len([p for p in series if p.get("close")]):
         return _sparkline(series)
     width, height, pad_x, pad_y = 600, 150, 4, 8
-    lo = min(p["low"] for p in points)
-    hi = max(p["high"] for p in points)
+    all_vals = [p["low"] for p in points] + [p["high"] for p in points]
+    for key in ("ma10", "white", "yellow"):
+        all_vals.extend(float(p[key]) for p in points if p.get(key))
+    lo = min(all_vals)
+    hi = max(all_vals)
     span = hi - lo or 1
     step = (width - pad_x * 2) / len(points)
     body = max(1.0, step * 0.62)
@@ -145,13 +148,27 @@ def _amv_kline(series: list[dict]) -> str:
             f'<line x1="{cx:.1f}" y1="{y(p["high"]):.1f}" x2="{cx:.1f}" y2="{y(p["low"]):.1f}" stroke="{color}" stroke-width="1"/>'
             f'<rect x="{cx - body / 2:.1f}" y="{top:.1f}" width="{body:.1f}" height="{max(1.0, bottom - top):.1f}" fill="{color}"/>'
         )
-    first, last = _date_cn(points[0]["date"]).split(" ")[0], _date_cn(points[-1]["date"]).split(" ")[0]
+
+    overlays = []
+    for key, stroke, dash in (
+        ("yellow", "#d97706", ""),
+        ("white", "#64748b", ""),
+        ("ma10", "#3b6fe0", ' stroke-dasharray="4 3"'),
+    ):
+        pts = [
+            f"{pad_x + i * step + step / 2:.1f},{y(float(p[key])):.1f}"
+            for i, p in enumerate(points)
+            if p.get(key)
+        ]
+        if len(pts) >= 2:
+            overlays.append(
+                f'<polyline fill="none" stroke="{stroke}" stroke-width="1.3"{dash} points="{" ".join(pts)}"/>'
+            )
+
     return (
         f'<svg class="kline" viewBox="0 0 {width} {height}" preserveAspectRatio="none" role="img" '
-        f'aria-label="活跃市值近{len(points)}个交易日日K线，背景红色为多头区间，绿色为空头区间">'
-        + "".join(bands) + "".join(candles) + "</svg>"
-        f'<div class="sub" style="display:flex;justify-content:space-between"><span>{_e(first)}</span>'
-        f'<span>近{len(points)}个交易日日K · 背景红=多头 绿=空头</span><span>{_e(last)}</span></div>'
+        f'aria-label="活跃市值近{len(points)}个交易日日K线，背景红色为多头区间，绿色为空头区间，叠加MA10与黄白双线">'
+        + "".join(bands) + "".join(candles) + "".join(overlays) + "</svg>"
     )
 
 
@@ -178,14 +195,11 @@ def _sparkline(series: list[dict]) -> str:
         segments.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{stroke}" stroke-width="2" stroke-linecap="round"/>')
     lx, ly = xy(len(points) - 1, points[-1])
     last_color = color.get(points[-1]["state"], "var(--muted)")
-    first, last = _date_cn(points[0]["date"]).split(" ")[0], _date_cn(points[-1]["date"]).split(" ")[0]
     return (
         f'<svg viewBox="0 0 {width} {height}" preserveAspectRatio="none" role="img" '
         f'aria-label="活跃市值近{len(points)}天走势，红色为多头区间，绿色为空头区间">'
         + "".join(segments)
         + f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3.5" fill="{last_color}"/></svg>'
-        f'<div class="sub" style="display:flex;justify-content:space-between"><span>{_e(first)}</span>'
-        f'<span>近{len(points)}个交易日 · 红=多头 绿=空头</span><span>{_e(last)}</span></div>'
     )
 
 
@@ -194,21 +208,42 @@ def _amv_card(amv: dict | None, behind: bool) -> str:
         return '<div class="card empty">没有读到活跃市值数据（指南针 Z_SK/day.vdat）。</div>'
     label, cls = {"BULL": ("多头", "bull"), "BEAR": ("空头", "bear")}.get(amv["state"], ("未知", "unknown"))
     since = _date_cn(amv["since"]).split(" ")[0] if amv.get("since") else ""
-    nexts = []
-    if amv.get("bull_at") is not None:
-        nexts.append(f'明天涨 <b class="up">≥ {amv["bull_at"]:+.2f}%</b> 转多头')
-    if amv.get("bear_at") is not None:
-        nexts.append(f'明天跌 <b class="down">≤ {amv["bear_at"]:+.2f}%</b> 转空头')
     stale = f'<div class="note" style="margin-top:8px">活跃市值还停在 {_e(_date_cn(amv["date"]))}，指南针没更新到最新交易日</div>' if behind else ""
+
+    gate_badges = {
+        "OPEN": ('<span class="tag buy">闸门开放</span>',),
+        "CAUTION": ('<span class="tag fly">谨慎多头</span>',),
+        "CLOSED": ('<span class="tag sell">空头禁推</span>',),
+    }
+    badge = gate_badges.get(amv.get("gate_level", ""), ("",))[0]
+
+    tech_parts: list[str] = []
+    if amv.get("ma10"):
+        ma_tag = "站上MA10" if amv.get("above_ma10") else "MA10下方"
+        dist = amv.get("dist_ma10_pct")
+        tech_parts.append(f"{ma_tag}" + (f"({dist:+.1f}%)" if dist is not None else ""))
+    if amv.get("line_position") and amv.get("line_position") != "数据不足":
+        tech_parts.append(f"双线：{amv['line_position']}")
+    if amv.get("bull_at") is not None:
+        tech_parts.append(f"次日转多 ≥ +{amv['bull_at']:.2f}%")
+    if amv.get("bear_at") is not None:
+        tech_parts.append(f"次日转空 ≤ {amv['bear_at']:.1f}%")
+    tech_line = f'<div class="meta">{" · ".join(_e(t) for t in tech_parts)}</div>' if tech_parts else ""
+
+    warn_html = "".join(
+        f'<div class="note" style="margin-top:6px">⚠ {_e(w)}</div>'
+        for w in (amv.get("warnings") or [])
+    )
+    legend = '<div class="sub" style="margin-top:4px;text-align:right">虚蓝=MA10 · 灰=0AMV白线 · 橙=0AMV黄线</div>' if any(
+        p.get("ma10") for p in (amv.get("series") or [])
+    ) else ""
+
     return (
         '<div class="card amv"><div>'
-        f'<div class="sub">活跃市值 · {_e(_date_cn(amv["date"]))}</div>'
-        f'<div class="state {cls}">{label}</div>'
+        f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><div class="state {cls}">{label}</div>{badge}</div>'
         f'<div class="meta">第 {amv["days_in_state"]} 天（自 {_e(since)}）· 当日 {_pct(amv["pct_chg"])}</div>'
-        f'{stale}</div><div>'
-        f'<div class="next">{"　".join(nexts)}</div>'
-        f'{_amv_kline(amv.get("series", []))}'
-        '<div class="sub" style="margin-top:4px">只作大盘背景，不否决选股和加仓。</div>'
+        f'{tech_line}{warn_html}{stale}</div><div>'
+        f'{_amv_kline(amv.get("series", []))}{legend}'
         "</div></div>"
     )
 
@@ -246,30 +281,239 @@ def _holding_card(view: dict) -> str:
     if earlier:
         sells += f'<span class="muted" style="font-size:12px">近{5}日还有 {_e("、".join(earlier))}</span>'
     sells = sells or '<span class="muted">无</span>'
+    ds = view.get("dual_stop") or {}
+    stop_row = ""
+    if ds.get("structure_stop"):
+        stop_row = (
+            f'<div class="row"><span class="k">止损</span><span class="muted">'
+            f'结构 {ds["structure_stop"]:.2f} · -7% {ds["hard_stop_half"]:.2f} · -9.5% {ds["hard_stop_clear"]:.2f}</span></div>'
+        )
     return (
         f'<div class="card">{_head(view)}{_bricks(view)}<div class="rows">'
         f'<div class="row"><span class="k">加仓</span><span>{add}</span></div>'
         f'<div class="row"><span class="k">放飞</span><span>{fly}</span></div>'
         f'<div class="row"><span class="k">卖出</span><span class="tags" style="margin:0">{sells}</span></div>'
+        f'{stop_row}'
         f'<div class="row"><span class="k">BOLL</span><span class="muted">日 {_e(view["boll_day"])} · 周 {_e(view["boll_week"])}</span></div>'
         "</div></div>"
     )
 
 
+def _penetration_sparkline(series: list[dict]) -> str:
+    """沪深 300 ETF 穿透率近 N 日走势折线图（内联 SVG）。"""
+    points = [p for p in (series or []) if p.get("penetration_pct") is not None]
+    if len(points) < 2:
+        return ""
+    width, height, pad_x, pad_y = 320, 44, 4, 6
+    vals = [float(p["penetration_pct"]) for p in points]
+    lo, hi = min(vals), max(vals)
+    span = (hi - lo) or 0.1
+    step = (width - pad_x * 2) / (len(points) - 1)
+
+    coords = [
+        (pad_x + i * step, height - pad_y - (v - lo) / span * (height - pad_y * 2))
+        for i, v in enumerate(vals)
+    ]
+    pts_str = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+    area_str = f"{coords[0][0]:.1f},{height - pad_y:.1f} {pts_str} {coords[-1][0]:.1f},{height - pad_y:.1f}"
+    lx, ly = coords[-1]
+    return (
+        f'<svg viewBox="0 0 {width} {height}" style="width:100%;max-width:340px;height:44px;display:block" '
+        f'preserveAspectRatio="none" role="img" aria-label="沪深300 ETF 穿透率近{len(points)}日走势">'
+        f'<polygon points="{area_str}" fill="rgba(59,111,224,.10)"/>'
+        f'<polyline fill="none" stroke="var(--accent)" stroke-width="1.8" points="{pts_str}"/>'
+        f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="3" fill="var(--accent)"/>'
+        "</svg>"
+    )
+
+
+def _thermometer_card(thermo: dict | None, penetration: dict | None = None) -> str:
+    """汪汪队温度计：沪深 300 ETF 穿透率（T+1）+ 四大 300ETF 当日量能。"""
+    if not thermo and not penetration:
+        return ""
+
+    parts: list[str] = []
+
+    if penetration and penetration.get("penetration_pct") is not None:
+        p_lvl = {
+            "HIGH": "sell",
+            "ELEVATED": "fly",
+            "NORMAL": "src",
+            "LOW": "buy",
+        }.get(penetration.get("level", ""), "")
+        pct_val = float(penetration["penetration_pct"])
+        d1 = penetration.get("delta_pct")
+        d5 = penetration.get("delta_5d_pct")
+        d1_html = f"日 {d1:+.2f}pct" if d1 is not None else ""
+        d5_html = f"5日 {d5:+.2f}pct" if d5 is not None else ""
+        deltas = " · ".join(x for x in (d1_html, d5_html) if x)
+        bench = float(penetration.get("benchmark_924_pct") or 5.2)
+        ratio = float(penetration.get("ratio_to_924_pct") or (pct_val / bench * 100.0))
+        aum = float(penetration.get("etf_total_aum_yi") or 0)
+        ffmv = float(penetration.get("index_free_float_yi") or 0) / 1e4
+        td = penetration.get("trade_date", "")
+        spark = _penetration_sparkline(penetration.get("series") or [])
+        series = penetration.get("series") or []
+        span_txt = (
+            f"{series[0]['date'][5:]} ({series[0]['penetration_pct']:.2f}%) → {series[-1]['date'][5:]} ({series[-1]['penetration_pct']:.2f}%)"
+            if len(series) >= 2
+            else ""
+        )
+        parts.append(
+            '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap">'
+            '<div style="flex:1;min-width:240px">'
+            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+            f'<b>沪深300 ETF 穿透率（T+1 · {_e(td)}）</b>'
+            f'<span style="font-size:20px;font-weight:700;font-variant-numeric:tabular-nums">{pct_val:.2f}%</span>'
+            f'<span class="tag {p_lvl}">{_e(penetration.get("status", ""))}</span>'
+            '</div>'
+            f'<div class="sub" style="margin-top:4px">{_e(deltas)}'
+            f'{" · " if deltas else ""}924峰值 {bench:.1f}%（当前占比 {ratio:.0f}%）· '
+            f'全市场{int(penetration.get("etf_count") or 0)}只300ETF合计 {aum:,.0f}亿 / 自由流通 {ffmv:.2f}万亿</div>'
+            f'<div class="sub" style="margin-top:4px">{_e(penetration.get("hint", ""))}</div>'
+            '</div>'
+            + (
+                f'<div style="min-width:220px;flex:0 1 320px">{spark}'
+                f'<div class="sub" style="font-size:11px;text-align:right">{_e(span_txt)}</div></div>'
+                if spark
+                else ""
+            )
+            + '</div>'
+        )
+
+    if thermo:
+        level_cls = {
+            "HIGH": "fly",
+            "ELEVATED": "fly",
+            "WARM": "src",
+            "NORMAL": "",
+        }.get(thermo.get("level", ""), "")
+        etfs = " · ".join(
+            f"{_e(e['code'])} {e['amount_yi']:.1f}亿({e['vol_ratio']:.1f}x)"
+            for e in (thermo.get("etfs") or [])
+        )
+        divider = ' style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)"' if parts else ""
+        parts.append(
+            f'<div{divider}>'
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
+            f'<div><b>汪汪队穿透温度计（四大300ETF量能）</b> <span class="tag {level_cls}">{_e(thermo.get("status", ""))}</span></div>'
+            f'<div class="sub">合计 <b>{thermo.get("today_amount_yi", 0):.1f} 亿</b> · 20日均量 <b>{thermo.get("vol_ratio", 0):.2f}x</b> · 3日均 {thermo.get("vol_ratio_3d", 0):.2f}x</div>'
+            '</div>'
+            f'<div class="sub" style="margin-top:4px">{_e(thermo.get("hint", ""))}</div>'
+            + (f'<div class="sub" style="margin-top:4px">{etfs}</div>' if etfs else "")
+            + '</div>'
+        )
+
+    return f'<div class="card" style="margin-top:12px">{"".join(parts)}</div>'
+
+
+def _sector_breadth_panel(breadth: dict | None) -> str:
+    """Top-Down 主线板块宽度 Top 10 与今日选股板块聚类。"""
+    if not breadth:
+        return ""
+    sectors = breadth.get("sectors") or []
+    clusters = breadth.get("pick_clusters") or []
+    if not sectors and not clusters:
+        return ""
+
+    cluster_html = ""
+    if clusters:
+        chips = []
+        for c in clusters[:8]:
+            br = f"宽度{c['white_above_yellow_ratio']:.0f}%" if c.get("white_above_yellow_ratio") is not None else ""
+            mf = (
+                f"5日{c['mf_5d_net_yi']:+.1f}亿"
+                if c.get("mf_5d_net_yi") is not None
+                else ""
+            )
+            meta = " ".join(x for x in (br, mf) if x)
+            cls = "buy" if c.get("tier") == "主线板块" else "src" if c.get("tier") == "次主线/轮动" else ""
+            chips.append(
+                f'<div class="block"><b>{_e(c["industry_name"])}</b> {len(c["codes"])} 只'
+                + (f' <span class="tag {cls}">{_e(meta)}</span>' if meta else "")
+                + '</div>'
+            )
+        cluster_html = f'<div class="blocks" style="margin-bottom:10px">{"".join(chips)}</div>'
+
+    table_html = ""
+    if sectors:
+        rows = []
+        for s in sectors[:10]:
+            tier = s.get("tier", "")
+            tcls = "buy" if tier == "主线板块" else "src" if tier == "次主线/轮动" else ""
+            mf_val = s.get("mf_5d_net_yi")
+            mf_html = (
+                f'<span class="{"up" if mf_val > 0 else "down" if mf_val < 0 else "muted"}">{mf_val:+.1f}亿</span>'
+                if mf_val is not None
+                else '<span class="muted">—</span>'
+            )
+            leaders = "、".join(_e(l["name"]) for l in (s.get("leaders") or [])[:2])
+            rows.append(
+                f'<tr><td><b>{_e(s["industry_name"])}</b> <span class="tag {tcls}">{_e(tier)}</span></td>'
+                f'<td class="num">{s["white_above_yellow_ratio"]:.1f}% ({s["bull_count"]}/{s["member_count"]})</td>'
+                f'<td class="num">{mf_html}</td>'
+                f'<td class="num">{s.get("pick_count", 0)}</td>'
+                f'<td class="muted">{leaders}</td></tr>'
+            )
+        table_html = (
+            '<details open><summary>全市场主线板块宽度 Top 10（白线&gt;黄线且站稳黄线占比 + 5日主力资金）</summary>'
+            '<div class="card scroll" style="margin-top:8px"><table><thead><tr>'
+            '<th>行业 / 分层</th><th class="num">多头宽度</th><th class="num">5日主力净流入</th>'
+            '<th class="num">今日选股</th><th>中军代表</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table></div></details>'
+        )
+    return cluster_html + table_html
+
+
 def _pick_card(pick: dict) -> str:
+    extra = ""
+    ind = pick.get("industry_name") or pick.get("industry") or ""
+    if ind:
+        br = pick.get("sector_breadth_pct")
+        br_txt = f" {br:.0f}%" if br is not None else ""
+        extra += f' <span class="tag ind">{_e(ind + br_txt)}</span>'
+    if pick.get("is_sector_leader"):
+        extra += ' <span class="tag src">中军</span>'
     tags = []
     for reason in pick["reasons"]:
         cls = "src" if reason.endswith("选出") else "buy" if ("B1" in reason) else ""
         tags.append(f'<span class="tag {cls}">{_e(reason)}</span>')
-    return f'<div class="card">{_head(pick)}<div class="tags">{"".join(tags)}</div></div>'
+    for flaw in (pick.get("b1_flaws") or []):
+        tags.append(f'<span class="tag fly">⚠ {_e(flaw)}</span>')
+    penalty = int(pick.get("b1_flaw_penalty") or 0)
+    if penalty > 0:
+        tags.append(f'<span class="tag sell">瑕疵扣 {penalty} 分</span>')
+    mf_yi = pick.get("sector_mf_5d_yi")
+    sub_parts: list[str] = []
+    if pick.get("sector_tier"):
+        sub_parts.append(
+            f'板块：{_e(pick.get("sector_tier", ""))}'
+            + (f' · 5日主力 {mf_yi:+.1f}亿' if mf_yi is not None else "")
+        )
+    ds = pick.get("dual_stop") or {}
+    if ds.get("structure_stop"):
+        sub_parts.append(f'止损：结构 {ds["structure_stop"]:.2f} / -7% {ds["hard_stop_half"]:.2f} / -9.5% {ds["hard_stop_clear"]:.2f}')
+    ks = pick.get("kelly_sizing") or {}
+    if ks.get("suggested_cap_pct") is not None:
+        sub_parts.append(f'仓位上限：{ks["suggested_cap_pct"]:.1f}%')
+    sub = "".join(f'<div class="sub" style="margin-top:6px">{part}</div>' for part in sub_parts)
+    return f'<div class="card">{_head(pick, extra)}<div class="tags">{"".join(tags)}</div>{sub}</div>'
 
 
-def _dividend_card(view: dict) -> str:
-    streak = f"连续{view['b1_streak']}天B1" if view["b1_streak"] > 1 else (view["b1_text"] or f"今日{view['b1_today']}")
+def _dividend_card(view: dict, weekly: bool = False) -> str:
+    if weekly:
+        w_streak = int(view.get("weekly_b1_streak") or 0)
+        tag = f"连续{w_streak}周B1" if w_streak > 1 else (view.get("weekly_b1_text") or f"本周{view.get('weekly_b1_today', '周B1')}")
+        w_white = float(view.get("weekly_white") or 0)
+        w_yellow = float(view.get("weekly_yellow") or 0)
+        line_hint = f" · 周白 {w_white:.2f} / 周黄 {w_yellow:.2f}" if w_white > 0 and w_yellow > 0 else ""
+    else:
+        tag = f"连续{view['b1_streak']}天B1" if view["b1_streak"] > 1 else (view["b1_text"] or f"今日{view['b1_today']}")
+        line_hint = ""
     return (
         f'<div class="card">{_head(view, f" <span class=\"tag ind\">{_e(view["industry"])}</span>")}'
-        f'<div class="tags"><span class="tag buy">{_e(streak)}</span><span class="tag">{_e(view["brick"])}</span></div>'
-        f'<div class="sub" style="margin-top:8px">BOLL 日 {_e(view["boll_day"])} · 周 {_e(view["boll_week"])}</div></div>'
+        f'<div class="tags"><span class="tag buy">{_e(tag)}</span><span class="tag">{_e(view["brick"])}</span></div>'
+        f'<div class="sub" style="margin-top:8px">BOLL 日 {_e(view["boll_day"])} · 周 {_e(view["boll_week"])}{_e(line_hint)}</div></div>'
     )
 
 
@@ -350,6 +594,9 @@ def _sync_text(sync: dict | None) -> str:
         return ""
     if not sync.get("ok"):
         return f'<span style="color:var(--warn)">没有交给工作台：{_e(sync.get("error", ""))}</span>'
+    if sync.get("gated"):
+        reason = sync.get("gate_reason") or "活跃市值空头区间，硬闸门已拦截推送"
+        return f'<span style="color:var(--warn)">🔒 {_e(reason)}（下方候选仅供复盘观察）。</span>'
     return f"名单已交给工作台，一分钟内同步到「{_e(sync['group'])}」分组。"
 
 
@@ -419,20 +666,30 @@ def render_report(report: dict, days: list[str]) -> str:
             f'<details><summary>过滤掉 {len(dropped)} 只（点开看原因）</summary><div class="card scroll" style="margin-top:8px">'
             f'<table><thead><tr><th>股票</th><th>来源</th><th>原因</th></tr></thead><tbody>{rows}</tbody></table></div></details>'
         )
-    picks_body = f'<div class="blocks">{blocks_html}</div>{pick_cards}{dropped_html}'
+    picks_body = f'{_sector_breadth_panel(report.get("sector_breadth"))}<div class="blocks" style="margin-top:10px">{blocks_html}</div>{pick_cards}{dropped_html}'
 
     dividend = report.get("dividend")
     dividend_html = ""
     if dividend is not None:
         b1 = dividend["b1"]
+        is_weekly = dividend.get("timeframe") == "weekly"
+        filtered = dividend.get("white_above_yellow")
+        if is_weekly:
+            title_div = "红利组 · 周线B1"
+            criteria = "当周出现周线 B1 且周白线高于周黄线"
+            empty = "本周没有符合条件的红利组周线 B1。"
+        else:
+            title_div = "红利组 · 今日B1"
+            criteria = "当天出现 B1 且白线高于黄线" if filtered else "当天出现 B1"
+            empty = "当日没有符合条件的红利组 B1。" if filtered else "今天电力、银行、保险里没有 B1。"
         body = (
-            f'<div class="grid">{"".join(_dividend_card(v) for v in b1)}</div>'
-            if b1 else '<div class="card empty">今天电力、银行、保险里没有 B1。</div>'
+            f'<div class="grid">{"".join(_dividend_card(v, weekly=is_weekly) for v in b1)}</div>'
+            if b1 else f'<div class="card empty">{empty}</div>'
         )
         failed = f"，{dividend['failed']} 只无法分析" if dividend.get("failed") else ""
         dividend_html = _section(
-            "红利组 · 今日B1", f"{len(b1)} / {dividend['total']}",
-            f"电力、银行、保险共 {dividend['total']} 只，只列今天出现 B1 的{failed}。", body, "dividend",
+            title_div, f"{len(b1)} / {dividend['total']}",
+            f"电力、银行、保险共 {dividend['total']} 只，只列{criteria}的个股{failed}。", body, "dividend",
         )
 
     rules = report.get("rules", {})
@@ -444,10 +701,11 @@ def render_report(report: dict, days: list[str]) -> str:
 <title>{_e(title)}</title><style>{CSS}</style></head>
 <body><div class="wrap">
 <header><div><h1>每日选股 · {_e(_date_cn(date_text))}</h1>
-<div class="sub">行情 {_e(_ymd(report.get("data_date", "")))}（{_e(source)}）· 生成于 {_e(report.get("generated_at", ""))}</div></div>
+<div class="sub">行情 {_e(_ymd(report.get("data_date", "")))}（{_e(source)}）· {"补算于" if report.get("backfilled") else "生成于"} {_e(report.get("generated_at", ""))}</div></div>
 {_nav(date_text, days)}</header>
 {_notes(report)}
 {_amv_card(report.get("amv"), report.get("amv_behind", False))}
+{_thermometer_card(report.get("csi300_thermometer"), report.get("etf_penetration"))}
 {_section("持仓", f"{len(holdings)} 只", "加仓只看 B1；放飞和卖出信号按技能规则。", holding_body, "holdings")}
 {_section("今日选股", f"{len(picks)} 只", "用通达信选股公式扫描、再经技能过滤后剩下的；每只只写买入理由。" + _sync_text(report.get("dsh_sync")), picks_body, "picks")}
 {dividend_html}
