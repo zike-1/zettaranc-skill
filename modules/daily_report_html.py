@@ -80,6 +80,14 @@ td.num,th.num{text-align:right}
 .stat .hint{color:var(--muted);font-size:12px}
 footer{margin-top:40px;color:var(--muted);font-size:12.5px;line-height:1.8}
 .scroll{overflow-x:auto}
+.tip-anchor{position:relative}
+.tip{display:inline-flex;align-items:center}
+.tip-btn{border:0;background:transparent;color:var(--muted);font:inherit;font-size:13px;padding:0 3px;cursor:help;line-height:1}
+.tip-btn:hover,.tip-btn:focus-visible{color:var(--text);outline:none}
+.tip-pop{display:none;position:absolute;left:0;top:100%;z-index:20;width:min(420px,calc(100vw - 48px));
+background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;
+box-shadow:0 6px 20px rgba(0,0,0,.14);font-size:12.5px;font-weight:400;line-height:1.55;white-space:pre-line;text-align:left}
+.tip:hover .tip-pop,.tip:focus-within .tip-pop{display:block}
 """
 
 
@@ -327,6 +335,32 @@ def _penetration_sparkline(series: list[dict]) -> str:
     )
 
 
+_PENETRATION_GUIDE = (
+    "【含义】全市场沪深300场内ETF合计规模 ÷ 沪深300自由流通市值（次日出数，看国家队锁仓水位）。\n"
+    "• <2.5% 低位吸筹：前期筹码已吐清，多在磨底，别急盼立刻反转\n"
+    "• 2.5%–3.5% 中性爬坡：托而不举、兜底防崩，缺场外合力时较磨人\n"
+    "• 3.5%–4.5%+ 高位锁仓：底部坐实近临界点火区（924峰值约5.2%）\n"
+    "【用法】重点看近5日方向（连升=净申购兜底，高位连降=逢高兑现降温）；搭配活跃市值转多更可靠。"
+)
+
+_THERMOMETER_GUIDE = (
+    "【含义】四大300ETF当日成交额 ÷ 20日均量，判断当天国家队有没有盘中/尾盘动手干预。\n"
+    "• <1.2x 常态波动：自然博弈，盘面信号最真实\n"
+    "• 1.2x–1.5x 温和放量：轻度护盘或做T，先观察\n"
+    "• ≥1.5x 明显干预 / ≥2.0x 重手护盘：警惕“拉权重、砸中小盘”的指数失真\n"
+    "【口诀】温度计爆表+活跃市值空头=只托不举，勿追高；看能否连拉抗砸并带动场外跟进。"
+)
+
+
+def _hover_tip(label: str, text: str) -> str:
+    return (
+        f'<span class="tip">'
+        f'<button type="button" class="tip-btn" aria-label="{_e(label)}">ⓘ</button>'
+        f'<span role="tooltip" class="tip-pop">{_e(text)}</span>'
+        f"</span>"
+    )
+
+
 def _thermometer_card(thermo: dict | None, penetration: dict | None = None) -> str:
     """汪汪队温度计：沪深 300 ETF 穿透率（T+1）+ 四大 300ETF 当日量能。"""
     if not thermo and not penetration:
@@ -362,8 +396,9 @@ def _thermometer_card(thermo: dict | None, penetration: dict | None = None) -> s
         parts.append(
             '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:16px;flex-wrap:wrap">'
             '<div style="flex:1;min-width:240px">'
-            '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+            '<div class="tip-anchor" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'
             f'<b>沪深300 ETF 穿透率（T+1 · {_e(td)}）</b>'
+            f'{_hover_tip("沪深300 ETF穿透率说明", _PENETRATION_GUIDE)}'
             f'<span style="font-size:20px;font-weight:700;font-variant-numeric:tabular-nums">{pct_val:.2f}%</span>'
             f'<span class="tag {p_lvl}">{_e(penetration.get("status", ""))}</span>'
             '</div>'
@@ -395,8 +430,10 @@ def _thermometer_card(thermo: dict | None, penetration: dict | None = None) -> s
         divider = ' style="margin-top:10px;padding-top:10px;border-top:1px solid var(--line)"' if parts else ""
         parts.append(
             f'<div{divider}>'
-            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
-            f'<div><b>汪汪队穿透温度计（四大300ETF量能）</b> <span class="tag {level_cls}">{_e(thermo.get("status", ""))}</span></div>'
+            '<div class="tip-anchor" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">'
+            f'<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap"><b>汪汪队穿透温度计（四大300ETF量能）</b>'
+            f'{_hover_tip("汪汪队量能温度计说明", _THERMOMETER_GUIDE)}'
+            f' <span class="tag {level_cls}">{_e(thermo.get("status", ""))}</span></div>'
             f'<div class="sub">合计 <b>{thermo.get("today_amount_yi", 0):.1f} 亿</b> · 20日均量 <b>{thermo.get("vol_ratio", 0):.2f}x</b> · 3日均 {thermo.get("vol_ratio_3d", 0):.2f}x</div>'
             '</div>'
             f'<div class="sub" style="margin-top:4px">{_e(thermo.get("hint", ""))}</div>'

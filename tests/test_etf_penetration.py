@@ -147,6 +147,9 @@ def test_thermometer_card_renders_penetration_and_sparkline():
     assert "924峰值 5.2%" in html
     assert "<svg" in html
     assert "184.5 亿" in html
+    assert 'role="tooltip"' in html
+    assert "自由流通市值" in html
+    assert "20日均量" in html
 
     full_html = render_report(
         {
