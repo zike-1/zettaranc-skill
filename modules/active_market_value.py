@@ -387,6 +387,81 @@ def _amv_line_position(close: float, white: float | None, yellow: float | None) 
     return "跌破黄线" if white >= yellow else "双线下方"
 
 
+def classify_amv_macd(closes: list[float]) -> dict:
+    """计算 0AMV 的标准 MACD(12,26,9) 并识别 Z 哥体系的周期阶段。
+
+    - 0轴上二次金叉主升：DIF>0 且 DEA>0 且 DIF>=DEA，且本轮连续位于 0 轴之上以来经历过回踩死叉后再次金叉；
+    - 刚过0轴震荡：DIF>0 且 DIF>=DEA，但刚上穿 0 轴尚未形成二次金叉，易震荡反复；
+    - 0轴上死叉警戒：水上(DIF>0 或 DEA>0)但 DIF<DEA，警惕主升浪衰减；
+    - 0轴下金叉修复：DIF<=0 且 DIF>=DEA，仍属水下修复/筑底；
+    - 0轴下空头：DIF<=0 且 DIF<DEA，空头压制。
+    """
+    n = len(closes)
+    if n < 35:
+        return {
+            "macd_dif": None,
+            "macd_dea": None,
+            "macd_hist": None,
+            "macd_phase": "数据不足",
+            "macd_phase_code": "INSUFFICIENT",
+            "macd_hint": "活跃市值历史不足 35 日，暂不判别 MACD 阶段",
+        }
+    ema12 = _ema_list(closes, 12)
+    ema26 = _ema_list(closes, 26)
+    difs = [float(a) - float(b) for a, b in zip(ema12, ema26)]
+    deas = [float(v) for v in _ema_list(difs, 9)]
+    hists = [2.0 * (d - e) for d, e in zip(difs, deas)]
+
+    dif_now = difs[-1]
+    dea_now = deas[-1]
+    hist_now = hists[-1]
+
+    # 追踪最近一次 DIF 上穿 0 轴以来，水上阶段出现过几次「多头段」（首次上穿/金叉算第 1 段，死叉后再金叉算第 2 段+）
+    above_zero_start = n - 1
+    while above_zero_start > 0 and difs[above_zero_start - 1] > 0:
+        above_zero_start -= 1
+    bull_waves_above_zero = 0
+    if dif_now > 0:
+        in_bull = False
+        for i in range(above_zero_start, n):
+            if difs[i] >= deas[i]:
+                if not in_bull:
+                    bull_waves_above_zero += 1
+                    in_bull = True
+            else:
+                in_bull = False
+
+    if dif_now > 0 and dea_now > 0 and dif_now >= dea_now and bull_waves_above_zero >= 2:
+        phase = "0轴上二次金叉主升"
+        code = "BULL_SECOND_CROSS"
+        hint = "0轴之上二次金叉（主升浪特征）：趋势流畅度最高，可顺势紧跟主线板块"
+    elif dif_now > 0 and dif_now >= dea_now:
+        phase = "刚过0轴震荡"
+        code = "JUST_ABOVE_ZERO"
+        hint = "刚上穿0轴首次多头：常有震荡反复与假突破，仓位宜克制、等二次金叉确认主升"
+    elif (dif_now > 0 or dea_now > 0) and dif_now < dea_now:
+        phase = "0轴上死叉警戒"
+        code = "ABOVE_ZERO_DEAD_CROSS"
+        hint = "0轴上方死叉/回落：警惕本轮多头主升告一段落，优先防守保利润"
+    elif dif_now <= 0 and dif_now >= dea_now:
+        phase = "0轴下金叉修复"
+        code = "BELOW_ZERO_REBOUND"
+        hint = "0轴下方金叉修复：仍属水下筑底或超跌反抽，切忌提前重仓博弈"
+    else:
+        phase = "0轴下空头"
+        code = "BELOW_ZERO_BEAR"
+        hint = "0轴下方空头水下压制：整体环境偏弱，防守控仓为主"
+
+    return {
+        "macd_dif": round(dif_now, 2),
+        "macd_dea": round(dea_now, 2),
+        "macd_hist": round(hist_now, 2),
+        "macd_phase": phase,
+        "macd_phase_code": code,
+        "macd_hint": hint,
+    }
+
+
 def amv_series_metrics(points: list[ActiveMarketValuePoint]) -> list[dict]:
     """逐日计算 0AMV 的 MA10、自身黄白双线与上影线指标（用于 K 线叠加与闸门评估）。"""
     if not points:
@@ -478,8 +553,20 @@ def amv_technical_snapshot(
     line_pos = _amv_line_position(last_point.close, white, yellow)
     shadow_warn = bool(last_m["upper_shadow_warning"])
     fakeouts_20d = _count_recent_fakeouts(states, window=20)
+    macd_info = classify_amv_macd([p.close for p in points])
+
+    prev_close = points[-2].close if len(points) >= 2 else last_point.open
+    intraday_max_pct = round((last_point.high / prev_close - 1.0) * 100.0, 2) if prev_close > 0 else 0.0
+    intraday_fakeout_warning = bool(
+        intraday_max_pct >= 3.5 and (last_state.state != "BULL" or shadow_warn)
+    )
 
     warnings: list[str] = []
+    if intraday_fakeout_warning:
+        warnings.append(
+            f"防半场开香槟：盘中一度冲高 +{intraday_max_pct:.2f}% 后回吐至 {last_point.pct_chg:+.2f}%，"
+            "早盘冲高未守稳，严禁追高"
+        )
     if shadow_warn:
         if last_state.state == "BULL":
             warnings.append(
@@ -493,6 +580,8 @@ def amv_technical_snapshot(
         warnings.append(f"多头但仍处 0AMV MA10（{ma10:,.0f}）下方（{dist_ma10_pct:+.2f}%），警惕弱反抽/假多头")
     if last_state.state == "BULL" and fakeouts_20d >= 2:
         warnings.append(f"近20日已出现 {fakeouts_20d} 次短命多头假突破，控仓防反复")
+    if macd_info["macd_phase_code"] == "ABOVE_ZERO_DEAD_CROSS":
+        warnings.append("0AMV MACD 水上死叉警戒：主升浪动能衰减，注意逢高兑现与防守")
 
     if last_state.state == "BEAR":
         gate_level = "CLOSED"
@@ -522,6 +611,14 @@ def amv_technical_snapshot(
         "upper_shadow_ratio": last_m["upper_shadow_ratio"],
         "upper_shadow_pct": last_m["upper_shadow_pct"],
         "upper_shadow_warning": shadow_warn,
+        "intraday_max_pct": intraday_max_pct,
+        "intraday_fakeout_warning": intraday_fakeout_warning,
+        "macd_dif": macd_info["macd_dif"],
+        "macd_dea": macd_info["macd_dea"],
+        "macd_hist": macd_info["macd_hist"],
+        "macd_phase": macd_info["macd_phase"],
+        "macd_phase_code": macd_info["macd_phase_code"],
+        "macd_hint": macd_info["macd_hint"],
         "days_in_state": days_in_state,
         "bull_days": bull_days,
         "state_cum_pct": state_cum_pct,

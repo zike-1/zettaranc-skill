@@ -11,7 +11,10 @@ def calculate_zg_white(klines: list[DailyData]) -> float:
         return 0
     closes = [k.close for k in klines]
     series = white_line_series(closes)
-    return round(series[-1], 2) if series else 0
+    if not series:
+        return 0
+    val = series[-1]
+    return round(val, 3 if val < 5 else 2)
 
 
 def calculate_dg_yellow(klines: list[DailyData]) -> float:
@@ -27,7 +30,7 @@ def calculate_dg_yellow(klines: list[DailyData]) -> float:
     # 取最后一个非 None 值
     for v in reversed(series):
         if v is not None:
-            return round(v, 2)
+            return round(v, 3 if v < 5 else 2)
     return 0
 
 

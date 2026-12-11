@@ -304,9 +304,20 @@ def build_parser() -> argparse.ArgumentParser:
     # ── preclose：14:35 尾盘盘中巡检（只读）──
     p_pre = subparsers.add_parser("preclose", help="14:35 尾盘巡检：实时补齐当天K线，分级输出止损/放飞/尾盘B1与仓位上限")
     p_pre.add_argument("--codes", default="", help="逗号分隔的股票代码（默认读取 DSH 持仓+自选）")
+    p_pre.add_argument("--phase", choices=["auto", "midday", "preclose"], default="auto", help="巡检阶段：midday(11:20早盘观察) / preclose(14:35尾盘双确认) / auto")
+    p_pre.add_argument("--refresh-amv", action="store_true", help="巡检前尝试隐藏刷新指南针 0AMV 盘中快照")
     p_pre.add_argument("--force", action="store_true", help="忽略周末/开盘前时间检查，强制执行")
     p_pre.add_argument("--push", action="store_true", help="有紧急信号时通过飞书/PushPlus 推送")
     p_pre.add_argument("--json", action="store_true", help="JSON输出")
+
+    # ── sync-daily：每日日线增量同步到本地固定目录（通达信官网zip优先，腾讯批量兜底）──
+    p_sd = subparsers.add_parser("sync-daily", help="同步每日日线增量到本地固定目录（供工作台全市场秒扫）")
+    p_sd.add_argument("--date", default="", help="指定日期 YYYYMMDD（省略则自动补齐最新缺失日）")
+    p_sd.add_argument("--from-zip", default="", help="离线导入已下载的通达信 g4day 压缩包路径")
+    p_sd.add_argument("--out", default="", help="输出目录（默认 DSH_HOME/daily-bars）")
+    p_sd.add_argument("--force", action="store_true", help="强制覆盖已有同日文件")
+    p_sd.add_argument("--no-fallback", action="store_true", help="不回退到腾讯批量行情兜底")
+    p_sd.add_argument("--json", action="store_true", help="JSON输出")
 
     # ── simulate ──
     p_sim = subparsers.add_parser("simulate", help="端到端交易模拟回测（择时+选股+仓位+卖出）")
@@ -403,6 +414,28 @@ def _argparse_error_message(parser: argparse.ArgumentParser, argv: list[str]) ->
         if ": error: " in line:
             return line.split(": error: ", 1)[1].strip()
     return "命令行参数错误"
+
+
+def cmd_sync_daily(args) -> int | None:
+    from pathlib import Path
+
+    from .daily_bars_sync import sync_daily_bars
+
+    res = sync_daily_bars(
+        out_dir=Path(args.out) if args.out else None,
+        from_zip=Path(args.from_zip) if args.from_zip else None,
+        target_date=args.date or None,
+        fallback_tencent=not args.no_fallback,
+        force=bool(args.force),
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        synced_txt = ", ".join(f"{x['date']}({x['source']}:{x['count']})" for x in res["synced"]) or "无新增"
+        print(f"每日日线同步完成 -> {res['out_dir']} | 新增: {synced_txt} | 跳过: {len(res['skipped'])}")
+        for err in res["errors"]:
+            print(f"  ⚠ {err}", file=sys.stderr)
+    return 0
 
 
 def cmd_report(args) -> int | None:
@@ -624,6 +657,8 @@ def cmd_preclose(args) -> None:
         codes=codes,
         force=bool(getattr(args, "force", False)),
         push=bool(getattr(args, "push", False)),
+        phase=str(getattr(args, "phase", "auto") or "auto"),
+        refresh_amv_flag=bool(getattr(args, "refresh_amv", False)),
     )
     if getattr(args, "json", False):
         _print_json(res)
@@ -716,6 +751,7 @@ def main() -> None:
         "self-optimize": cmd_self_optimize,
         "monitor": cmd_monitor,
         "preclose": cmd_preclose,
+        "sync-daily": cmd_sync_daily,
         "simulate": cmd_simulate,
         "verify": cmd_verify_v10,
     }
@@ -729,7 +765,7 @@ def main() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
 
     try:
-        if not (args.command == "review" and args.bars_stdin):
+        if not (args.command == "review" and args.bars_stdin) and args.command != "sync-daily":
             _ensure_database()
         # handler 的返回值是进程退出码。多数 handler 返回 None（等价 0），
         # 但 cmd_verify_v10 / cmd_self_optimize 会返回非 0——以前这里丢弃返回值，

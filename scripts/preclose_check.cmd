@@ -10,7 +10,7 @@ if defined REPORT_OUT_DIR (set "LOGDIR=%REPORT_OUT_DIR:/=\%\logs") else (set "LO
 if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') do set TODAY=%%d
 echo ===== %date% %time% preclose start >> "%LOGDIR%\%TODAY%-preclose.log"
-".venv\Scripts\python.exe" -m modules.cli preclose --push >> "%LOGDIR%\%TODAY%-preclose.log" 2>&1
+".venv\Scripts\python.exe" -m modules.cli preclose --phase preclose --refresh-amv --push >> "%LOGDIR%\%TODAY%-preclose.log" 2>&1
 set "RC=%errorlevel%"
 echo ===== %date% %time% preclose exit %RC% >> "%LOGDIR%\%TODAY%-preclose.log"
 endlocal & exit /b %RC%

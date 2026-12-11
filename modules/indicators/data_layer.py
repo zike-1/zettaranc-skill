@@ -584,7 +584,7 @@ _PIPELINE: list[tuple[int, Callable[[Any, Any], None]]] = [
     (10, _step_wr),
     (20, _step_bollinger),
     (0, _step_vol_ratio),
-    (115, _step_double_line),
+    (10, _step_double_line),
     (22, _step_needle_20),
     (22, _step_needle_30),
     (10, _step_brick),
@@ -624,7 +624,13 @@ def analyze_stock(ts_code: str, days: int = 100) -> IndicatorResult:
         return IndicatorResult(ts_code=ts_code, trade_date="")
 
     today = klines[-1]
-    cached = None if historical_kline_read() or supplied_kline_read() else _load_indicator_cache(ts_code, today.trade_date)
+    from modules.tdx_local_client import history_prefix_active
+
+    cached = (
+        None
+        if historical_kline_read() or supplied_kline_read() or history_prefix_active(ts_code)
+        else _load_indicator_cache(ts_code, today.trade_date)
+    )
     if cached:
         return cached
 

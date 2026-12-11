@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from dataclasses import asdict
@@ -119,26 +120,165 @@ def classify_preclose_action(view: dict, *, is_holding: bool, amv_gate_level: st
     return "WATCH", notes
 
 
+def _default_watch_state_file() -> Path:
+    out_dir = os.environ.get("REPORT_OUT_DIR", "").strip()
+    base = Path(out_dir) / "data" if out_dir else Path(__file__).resolve().parent.parent / "data"
+    return base / ".amv_intraday_watch.json"
+
+
+def _load_morning_watch(state_file: Path, trade_date: str) -> dict | None:
+    try:
+        if not state_file.is_file():
+            return None
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("date") == trade_date:
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _save_morning_watch(state_file: Path, payload: dict) -> None:
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        logger.warning("写入早盘 0AMV 观察状态失败：%s", e)
+
+
+def evaluate_amv_double_confirm(
+    amv: dict | None,
+    *,
+    phase: str,
+    morning_state: dict | None,
+    trade_date: str,
+) -> dict:
+    """11:20 早盘观察 + 14:35 尾盘双确认（防半场开香槟骗炮拦截）。
+
+    - 早盘冲过 +4% 仅记入观察，绝不喊冲；
+    - 14:35 尾盘结合早盘记录做二次确认：守稳且无长上影回吐 → 双确认；回落或长上影 → 骗炮拦截。
+    """
+    if not amv:
+        return {
+            "phase": phase,
+            "status": "NO_AMV",
+            "label": "无0AMV数据",
+            "hint": "未读取到当日活跃市值，暂不作盘中双确认判断",
+        }
+    amv_date = str(amv.get("date") or "")
+    same_day = bool(amv_date and amv_date == trade_date)
+    pct_chg = float(amv.get("pct_chg") or 0.0)
+    two_day = float(amv.get("two_day_sum") or 0.0)
+    intraday_max = float(amv.get("intraday_max_pct") or pct_chg)
+    shadow_warn = bool(amv.get("upper_shadow_warning"))
+    fakeout_warn = bool(amv.get("intraday_fakeout_warning"))
+    state = str(amv.get("state") or "UNKNOWN").upper()
+
+    if not same_day:
+        return {
+            "phase": phase,
+            "status": "STALE_AMV",
+            "label": f"0AMV停在{amv_date or '旧日'}",
+            "hint": "指南针尚未刷新今日盘中 0AMV（可加 --refresh-amv 刷新后再核验）",
+        }
+
+    hit_4_now = pct_chg >= 4.0 or two_day >= 4.0
+    touched_4_intraday = max(pct_chg, intraday_max) >= 3.8 or two_day >= 4.0
+
+    if phase == "midday":
+        if touched_4_intraday:
+            return {
+                "phase": "midday",
+                "status": "MORNING_IGNITION_WATCH",
+                "label": "早盘冲高观察（防半场开香槟）",
+                "intraday_max_pct": round(intraday_max, 2),
+                "pct_chg": round(pct_chg, 2),
+                "hint": (
+                    f"11:20 观察：0AMV 盘中已冲至 {max(pct_chg, intraday_max):+.2f}%（现 {pct_chg:+.2f}%），"
+                    "具备早盘点火特征，但严禁盘中追高，请等 14:35 尾盘二次确认不回吐再出手"
+                ),
+            }
+        return {
+            "phase": "midday",
+            "status": "MORNING_CALM",
+            "label": "早盘常规观察",
+            "intraday_max_pct": round(intraday_max, 2),
+            "pct_chg": round(pct_chg, 2),
+            "hint": f"11:20 观察：0AMV 当前 {pct_chg:+.2f}%（最高 {intraday_max:+.2f}%），未触发早盘冲 4% 观察线",
+        }
+
+    morning_hit = bool(morning_state and morning_state.get("touched_4"))
+    if (morning_hit or touched_4_intraday) and (fakeout_warn or shadow_warn or (not hit_4_now and state != "BULL")):
+        peak = max(intraday_max, float((morning_state or {}).get("intraday_max_pct") or 0.0))
+        return {
+            "phase": "preclose",
+            "status": "FAKEOUT_BLOCKED",
+            "label": "骗炮拦截（早盘冲高回吐）",
+            "hint": (
+                f"14:35 尾盘拦截：早盘曾冲高至 +{peak:.2f}%，但尾盘回落至 {pct_chg:+.2f}% 或触发长上影预警，"
+                "典型空头/震荡骗炮，按纪律绝不追高"
+            ),
+        }
+    if morning_hit and (hit_4_now or state == "BULL") and not shadow_warn:
+        return {
+            "phase": "preclose",
+            "status": "DOUBLE_CONFIRMED_BULL",
+            "label": "早盘+尾盘双确认转多",
+            "hint": (
+                f"11:20 早盘点火 + 14:35 尾盘守稳（现 {pct_chg:+.2f}%，无长上影大幅回吐），"
+                "防骗炮检验通过，可按 B1/主线节奏执行"
+            ),
+        }
+    if not morning_hit and hit_4_now and not shadow_warn:
+        return {
+            "phase": "preclose",
+            "status": "LATE_RALLY_CAUTION",
+            "label": "尾盘偷袭冲4%（偏弱观察）",
+            "hint": (
+                f"早盘未达 4%、仅下午尾盘拉至 {pct_chg:+.2f}%（两日 {two_day:+.2f}%），"
+                "按群聊实证持续性通常弱于早盘点火，建议控制试错仓位"
+            ),
+        }
+    return {
+        "phase": "preclose",
+        "status": "NORMAL",
+        "label": "常规尾盘状态",
+        "hint": f"14:35 尾盘 0AMV {pct_chg:+.2f}%（状态 {state}），按常规闸门纪律执行",
+    }
+
+
 def run_preclose_check(
     codes: list[str] | None = None,
     *,
     now: datetime | None = None,
     force: bool = False,
     push: bool = False,
+    phase: str = "auto",
+    refresh_amv_flag: bool = False,
+    state_file: Path | None = None,
     watch_file: Path | None = None,
     groups_file: Path | None = None,
     tdx_dir: Path | None = None,
 ) -> dict:
-    """执行 14:35 尾盘盘中巡检：用盘中实时行情补齐当天 K 线，对持仓和自选分级告警。"""
+    """执行盘中/尾盘巡检（11:20 早盘观察 + 14:35 尾盘双确认）：实时补齐当天 K 线并分级告警。"""
     from modules import daily_selection_report as dsr
-    from modules.sector_breadth import compute_csi300_etf_thermometer
+    from modules.sector_breadth import CSI300_ETFS, compute_csi300_etf_thermometer
     from modules.tdx_local_client import clear_today_overlay
 
     current = now or datetime.now()
+    resolved_phase = phase if phase in ("midday", "preclose") else ("midday" if current.hour < 13 else "preclose")
     if not force and current.weekday() >= 5:
-        return {"ok": True, "skipped": True, "reason": "周末休市", "generated_at": f"{current:%Y-%m-%d %H:%M}"}
+        return {"ok": True, "skipped": True, "phase": resolved_phase, "reason": "周末休市", "generated_at": f"{current:%Y-%m-%d %H:%M}"}
     if not force and (current.hour, current.minute) < (9, 30):
-        return {"ok": True, "skipped": True, "reason": "尚未开盘", "generated_at": f"{current:%Y-%m-%d %H:%M}"}
+        return {"ok": True, "skipped": True, "phase": resolved_phase, "reason": "尚未开盘", "generated_at": f"{current:%Y-%m-%d %H:%M}"}
+
+    if refresh_amv_flag:
+        try:
+            from modules.zhinanzhen_refresh import refresh_amv
+
+            refresh_amv(f"{current:%Y-%m-%d}")
+        except Exception as e:  # noqa: BLE001 — 刷新失败不阻断巡检主流程
+            logger.warning("盘中刷新 0AMV 失败（继续用本地已有数据）：%s", e)
 
     if watch_file is None and groups_file is None:
         watch_file, groups_file = dsr.default_watch_files()
@@ -152,6 +292,23 @@ def run_preclose_check(
 
     amv = dsr.amv_summary()
     amv_gate_level = (amv or {}).get("gate_level", "WAIT")
+    today_iso = f"{current:%Y-%m-%d}"
+    watch_path = state_file or _default_watch_state_file()
+    morning_state = _load_morning_watch(watch_path, today_iso)
+    double_confirm = evaluate_amv_double_confirm(
+        amv, phase=resolved_phase, morning_state=morning_state, trade_date=today_iso
+    )
+    if resolved_phase == "midday" and double_confirm.get("status") in ("MORNING_IGNITION_WATCH", "MORNING_CALM"):
+        _save_morning_watch(
+            watch_path,
+            {
+                "date": today_iso,
+                "recorded_at": f"{current:%Y-%m-%d %H:%M}",
+                "touched_4": double_confirm["status"] == "MORNING_IGNITION_WATCH",
+                "intraday_max_pct": double_confirm.get("intraday_max_pct", 0.0),
+                "pct_chg": double_confirm.get("pct_chg", 0.0),
+            },
+        )
 
     root = tdx_dir or dsr.default_tdx_dir()
     thermo = None
@@ -162,8 +319,11 @@ def run_preclose_check(
     watches: list[dict] = []
 
     try:
+        overlay_targets = list(dict.fromkeys([*targets, *(code for code, _ in CSI300_ETFS)]))
+        if overlay_targets:
+            overlay = dsr.prepare_today_overlay(overlay_targets, current, min_time=(9, 30))
         if targets:
-            overlay = dsr.prepare_today_overlay(targets, current, min_time=(9, 30))
+            dsr.prepare_history_prefix(targets)
         if root is not None:
             thermo = compute_csi300_etf_thermometer(root)
         for code in targets:
@@ -197,11 +357,13 @@ def run_preclose_check(
     result = {
         "ok": True,
         "skipped": False,
+        "phase": resolved_phase,
         "generated_at": f"{current:%Y-%m-%d %H:%M}",
         "overlay_date": overlay.trade_date,
         "overlay_applied": overlay.applied,
         "checked_count": len(targets),
         "amv": {k: v for k, v in amv.items() if k != "series"} if amv else None,
+        "amv_double_confirm": double_confirm,
         "csi300_thermometer": thermo,
         "sell_alerts": alerts_sell,
         "fly_alerts": alerts_fly,
@@ -210,11 +372,17 @@ def run_preclose_check(
         "pushed": {},
     }
 
-    if push and (alerts_sell or alerts_fly or alerts_buy):
+    has_amv_notice = double_confirm.get("status") in (
+        "MORNING_IGNITION_WATCH",
+        "DOUBLE_CONFIRMED_BULL",
+        "FAKEOUT_BLOCKED",
+    )
+    if push and (alerts_sell or alerts_fly or alerts_buy or has_amv_notice):
         md = format_preclose_markdown(result)
+        phase_cn = "早盘观察" if resolved_phase == "midday" else "尾盘巡检"
         title = (
-            f"尾盘巡检 {current:%m-%d %H:%M}："
-            f"卖{len(alerts_sell)} / 飞{len(alerts_fly)} / 买{len(alerts_buy)}"
+            f"{phase_cn} {current:%m-%d %H:%M}："
+            f"{double_confirm.get('label', '')} | 卖{len(alerts_sell)} / 飞{len(alerts_fly)} / 买{len(alerts_buy)}"
         )
         from modules.notifier import notify_all
 
@@ -226,17 +394,22 @@ def run_preclose_check(
 
 
 def format_preclose_markdown(res: dict) -> str:
-    """将尾盘巡检结果渲染为简洁可读的终端 / Markdown 简报。"""
+    """将早盘观察 / 尾盘巡检结果渲染为简洁可读的终端 / Markdown 简报。"""
+    phase_cn = "早盘观察(11:20)" if res.get("phase") == "midday" else "尾盘巡检(14:35)"
     if res.get("skipped"):
-        return f"尾盘巡检跳过：{res.get('reason', '')}（{res.get('generated_at', '')}）"
-    lines = [f"### 尾盘巡检 · {res.get('generated_at', '')}（共检 {res.get('checked_count', 0)} 只，补齐实时 {res.get('overlay_applied', 0)} 只）"]
+        return f"{phase_cn}跳过：{res.get('reason', '')}（{res.get('generated_at', '')}）"
+    lines = [f"### {phase_cn} · {res.get('generated_at', '')}（共检 {res.get('checked_count', 0)} 只，补齐实时 {res.get('overlay_applied', 0)} 只）"]
     amv = res.get("amv") or {}
     if amv:
+        macd_tag = f" · MACD:{amv['macd_phase']}" if amv.get("macd_phase") else ""
         lines.append(
-            f"- **0AMV 闸门**：`{amv.get('state', 'UNKNOWN')}`（第 {amv.get('days_in_state', 0)} 天 · {amv.get('gate_level', 'WAIT')}）· {amv.get('gate_hint', '')}"
+            f"- **0AMV 闸门**：`{amv.get('state', 'UNKNOWN')}`（第 {amv.get('days_in_state', 0)} 天 · {amv.get('gate_level', 'WAIT')}{macd_tag}）· {amv.get('gate_hint', '')}"
         )
         for w in (amv.get("warnings") or []):
             lines.append(f"  - ⚠ {w}")
+    dc = res.get("amv_double_confirm") or {}
+    if dc.get("hint"):
+        lines.append(f"- **防骗炮双确认**：`{dc.get('label', '')}` · {dc['hint']}")
     thermo = res.get("csi300_thermometer")
     if thermo:
         lines.append(f"- **汪汪队温度计**：{thermo['status']}（300ETF {thermo['today_amount_yi']:.1f}亿 / {thermo['vol_ratio']:.2f}x）")

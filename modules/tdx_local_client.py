@@ -587,6 +587,21 @@ class TdxLocalClient:
             for i, row in enumerate(rows):
                 if np.isfinite(turnover[i]):
                     row["turnover_rate"] = round(float(turnover[i]), 4)
+        # 若该标的本地 .day 历史截短且登记了只读前序前复权历史，则在 display 口径下向前拼接
+        if basis == "display" and rows:
+            prefix = _history_prefix_overlay.get(to_symbol(ts_code))
+            if prefix:
+                first_local_date = rows[0]["trade_date"]
+                kept_prefix = [
+                    {**b, "ts_code": ts_code}
+                    for b in prefix
+                    if str(b.get("trade_date", "")) < first_local_date
+                ]
+                if kept_prefix:
+                    prev_close = float(kept_prefix[-1]["close"])
+                    if prev_close > 0:
+                        rows[0]["pct_chg"] = round((rows[0]["close"] / prev_close - 1.0) * 100.0, 4)
+                    rows = kept_prefix + rows
         return rows
 
     def get_kline_dicts(
@@ -794,6 +809,9 @@ def is_st_name(name: str) -> bool:
 # 本地还没下载的当天或近期多日 K 线（未复权，价格单位元、量单位股、额单位元），由调用方填入单根 dict 或升序 list[dict]。
 # 只在比本地最后一根更新时才拼上；进程内有效，用完调 clear_today_overlay。
 _today_overlay: dict[str, dict | list[dict]] = {}
+# 本地 .day 历史截短（如场内 ETF 只有 90~110 根、不足 114 根算黄线）时的只读前序历史补全（已按 display 前复权）。
+# 仅在进程内存中向前拼接，绝不写入通达信目录；随 clear_today_overlay 一并清空。
+_history_prefix_overlay: dict[str, list[dict]] = {}
 
 
 def set_today_overlay(bars: dict[str, dict | list[dict]]) -> None:
@@ -803,8 +821,21 @@ def set_today_overlay(bars: dict[str, dict | list[dict]]) -> None:
     _today_overlay.update({to_symbol(code): bar for code, bar in bars.items()})
 
 
+def set_history_prefix(bars: dict[str, list[dict]]) -> None:
+    """登记本地样本不足时的前序前复权历史 K 线（仅内存只读拼接，不落盘通达信目录）。"""
+    _history_prefix_overlay.clear()
+    _history_prefix_overlay.update({to_symbol(code): rows for code, rows in bars.items() if rows})
+
+
+def history_prefix_active(ts_code: str = "") -> bool:
+    if not ts_code:
+        return bool(_history_prefix_overlay)
+    return to_symbol(ts_code) in _history_prefix_overlay
+
+
 def clear_today_overlay() -> None:
     _today_overlay.clear()
+    _history_prefix_overlay.clear()
 
 
 @functools.lru_cache(maxsize=2)
@@ -863,6 +894,8 @@ __all__ = [
     "board_of",
     "business_days_behind",
     "clear_today_overlay",
+    "history_prefix_active",
+    "set_history_prefix",
     "set_today_overlay",
     "configured_root",
     "is_etf",

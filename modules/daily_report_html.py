@@ -225,6 +225,32 @@ def _amv_card(amv: dict | None, behind: bool) -> str:
     }
     badge = gate_badges.get(amv.get("gate_level", ""), ("",))[0]
 
+    macd_phase = str(amv.get("macd_phase") or "")
+    macd_code = str(amv.get("macd_phase_code") or "")
+    macd_badge = ""
+    if macd_phase and macd_code != "INSUFFICIENT":
+        macd_cls = (
+            "buy"
+            if macd_code == "BULL_SECOND_CROSS"
+            else "fly"
+            if macd_code in ("JUST_ABOVE_ZERO", "ABOVE_ZERO_DEAD_CROSS")
+            else "sell"
+            if macd_code == "BELOW_ZERO_BEAR"
+            else ""
+        )
+        macd_tip = _hover_tip(
+            "0AMV MACD 周期与防半场开香槟说明",
+            (
+                "【0AMV MACD 周期】\n"
+                "• 0轴上二次金叉主升：最流畅主升浪，顺势紧跟主线\n"
+                "• 刚过0轴震荡：首次上穿常有反复与假突破，仓位宜克制\n"
+                "• 0轴上死叉警戒：动能衰减，防主升告一段落\n"
+                "• 0轴下修复/空头：水下压制，防守为主\n"
+                "【防半场开香槟】上午盘中冲过 +4% 仅做观察记录，必须等 14:35 尾盘或收盘确认守稳且无长上影大幅回吐。"
+            ),
+        )
+        macd_badge = f'<span class="tag {macd_cls}">MACD:{_e(macd_phase)}</span>{macd_tip}'
+
     tech_parts: list[str] = []
     if amv.get("ma10"):
         ma_tag = "站上MA10" if amv.get("above_ma10") else "MA10下方"
@@ -248,7 +274,7 @@ def _amv_card(amv: dict | None, behind: bool) -> str:
 
     return (
         '<div class="card amv"><div>'
-        f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><div class="state {cls}">{label}</div>{badge}</div>'
+        f'<div class="tip-anchor" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><div class="state {cls}">{label}</div>{badge}{macd_badge}</div>'
         f'<div class="meta">第 {amv["days_in_state"]} 天（自 {_e(since)}）· 当日 {_pct(amv["pct_chg"])}</div>'
         f'{tech_line}{warn_html}{stale}</div><div>'
         f'{_amv_kline(amv.get("series", []))}{legend}'
@@ -296,11 +322,21 @@ def _holding_card(view: dict) -> str:
             f'<div class="row"><span class="k">止损</span><span class="muted">'
             f'结构 {ds["structure_stop"]:.2f} · -7% {ds["hard_stop_half"]:.2f} · -9.5% {ds["hard_stop_clear"]:.2f}</span></div>'
         )
+    line_row = ""
+    w_px = float(view.get("white") or 0)
+    y_px = float(view.get("yellow") or 0)
+    if w_px > 0 or y_px > 0:
+        w_txt = f"白 {w_px:g}" if w_px > 0 else "白 —"
+        y_txt = f"黄 {y_px:g}" if y_px > 0 else "黄 —"
+        pos_txt = f" · {view['line']}" if view.get("line") else ""
+        ma240_tag = f' <span class="tag fly">⚠ {_e(view["ma240_pressure"])}</span>' if view.get("ma240_pressure") else ""
+        line_row = f'<div class="row"><span class="k">双线</span><span class="muted">{_e(w_txt)} / {_e(y_txt)}{_e(pos_txt)}{ma240_tag}</span></div>'
     return (
         f'<div class="card">{_head(view)}{_bricks(view)}<div class="rows">'
         f'<div class="row"><span class="k">加仓</span><span>{add}</span></div>'
         f'<div class="row"><span class="k">放飞</span><span>{fly}</span></div>'
         f'<div class="row"><span class="k">卖出</span><span class="tags" style="margin:0">{sells}</span></div>'
+        f'{line_row}'
         f'{stop_row}'
         f'<div class="row"><span class="k">BOLL</span><span class="muted">日 {_e(view["boll_day"])} · 周 {_e(view["boll_week"])}</span></div>'
         "</div></div>"
@@ -517,6 +553,8 @@ def _pick_card(pick: dict) -> str:
         tags.append(f'<span class="tag {cls}">{_e(reason)}</span>')
     for flaw in (pick.get("b1_flaws") or []):
         tags.append(f'<span class="tag fly">⚠ {_e(flaw)}</span>')
+    if pick.get("ma240_pressure"):
+        tags.append(f'<span class="tag fly">⚠ {_e(pick["ma240_pressure"])}</span>')
     penalty = int(pick.get("b1_flaw_penalty") or 0)
     if penalty > 0:
         tags.append(f'<span class="tag sell">瑕疵扣 {penalty} 分</span>')

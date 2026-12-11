@@ -12,6 +12,8 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%"
 for /f %%d in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd"') do set TODAY=%%d
 echo ===== %date% %time% start >> "%LOGDIR%\%TODAY%.log"
 if /i "%~1"=="retry" goto retry
+rem Sync latest daily bars (TDX official zip first, Tencent batch fallback) to DSH_HOME\daily-bars
+".venv\Scripts\python.exe" -m modules.cli sync-daily >> "%LOGDIR%\%TODAY%.log" 2>&1
 ".venv\Scripts\python.exe" -m modules.cli report --refresh-amv --skip-if-current >> "%LOGDIR%\%TODAY%.log" 2>&1
 set "REPORT_RC=%errorlevel%"
 echo ===== %date% %time% report exit %REPORT_RC% >> "%LOGDIR%\%TODAY%.log"

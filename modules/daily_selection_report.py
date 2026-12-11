@@ -939,6 +939,107 @@ def prepare_today_overlay(
     return result
 
 
+def prepare_history_prefix(codes: list[str], *, min_bars: int = 120, fetch_count: int = 260) -> int:
+    """对本地通达信 .day 历史截短（< min_bars 根，如部分场内 ETF）的标的，在内存里用腾讯前复权日线补齐前序历史。
+
+    严格只读：绝不写通达信目录；仅当接口与本地首日收盘价一致时才拼接，失败时静默降级。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import urllib.request
+    from modules.tdx_local_client import TdxLocalClient, configured_root, set_history_prefix, to_symbol
+
+    root = configured_root()
+    if root is None or not codes:
+        return 0
+    client = TdxLocalClient(root)
+    short_targets: dict[str, tuple[str, float]] = {}
+    for raw in dict.fromkeys(codes):
+        sym = to_symbol(raw)
+        if sym[:2] not in ("sh", "sz"):
+            continue
+        rows = client.get_kline_dicts(raw, days=min_bars, basis="display")
+        if 0 < len(rows) < min_bars:
+            short_targets[raw] = (str(rows[0]["trade_date"]), float(rows[0]["close"]))
+    if not short_targets:
+        return 0
+
+    def fetch_prefix(code: str) -> tuple[str, list[dict]]:
+        sym = to_symbol(code)
+        first_date, first_close = short_targets[code]
+        tol = max(0.015, first_close * 0.01)
+        for base in _TENCENT_KLINE_HOSTS:
+            try:
+                url = f"{base}/appstock/app/fqkline/get?param={sym},day,,,{fetch_count},qfq"
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8", "ignore"))
+                data = (payload.get("data") or {}).get(sym) or {}
+                raw_rows = data.get("qfqday") or data.get("day") or []
+                if not raw_rows:
+                    continue
+                parsed: list[dict] = []
+                prev_c: float | None = None
+                for r in raw_rows:
+                    if not isinstance(r, list) or len(r) < 6:
+                        continue
+                    d = str(r[0]).replace("-", "")[:8]
+                    o_px, c_px, h_px, l_px, v_lots = float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])
+                    if len(d) != 8 or not d.isdigit() or c_px <= 0:
+                        continue
+                    pct = round((c_px / prev_c - 1.0) * 100.0, 4) if prev_c and prev_c > 0 else 0.0
+                    parsed.append({
+                        "ts_code": code,
+                        "trade_date": d,
+                        "open": round(o_px, 4),
+                        "high": round(h_px, 4),
+                        "low": round(l_px, 4),
+                        "close": round(c_px, 4),
+                        "vol": float(v_lots),
+                        "amount": round(c_px * v_lots / 10.0, 4),  # 千元：手*100股*价 / 1000
+                        "pct_chg": pct,
+                    })
+                    prev_c = c_px
+                overlap_idx = next((i for i, b in enumerate(parsed) if b["trade_date"] == first_date), None)
+                if overlap_idx is None or overlap_idx == 0:
+                    continue
+                if abs(parsed[overlap_idx]["close"] - first_close) > tol:
+                    continue
+                return code, parsed[:overlap_idx]
+            except Exception:  # noqa: BLE001 — 网络不可用或解析失败时静默降级
+                continue
+        return code, []
+
+    prefix_map: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(short_targets))) as pool:
+        for code, rows in pool.map(fetch_prefix, list(short_targets)):
+            if rows:
+                prefix_map[code] = rows
+    if prefix_map:
+        set_history_prefix(prefix_map)
+    return len(prefix_map)
+
+
+def _sync_kelly_with_amv_gate(views: list[dict], gate_level: str) -> None:
+    """将当日 0AMV 闸门状态统一同步到一组标的的凯利/台费仓位上限与空头禁 B2 提示。"""
+    if not views:
+        return
+    from modules.risk_sizing import compute_kelly_position_cap
+
+    is_closed = str(gate_level or "").upper() == "CLOSED"
+    for item in views:
+        if not isinstance(item, dict) or item.get("error"):
+            continue
+        item["b2_disabled_reason"] = "0AMV空头区间，按纪律禁用B2（仅防守或极小仓低吸）" if is_closed else ""
+        stop_pct = abs(float((item.get("dual_stop") or {}).get("primary_stop_pct") or -7.0))
+        prev_k = item.get("kelly_sizing") or {}
+        item["kelly_sizing"] = compute_kelly_position_cap(
+            stop_loss_pct=stop_pct,
+            target_gain_pct=float(prev_k.get("target_gain_pct") or 15.0),
+            amv_gate_level=gate_level,
+            flaw_penalty=int(item.get("b1_flaw_penalty") or 0),
+        )
+
+
 # ───────────────────────── 判断规则（纯函数） ─────────────────────────
 
 
@@ -1344,9 +1445,15 @@ def add_position_verdict(streak: int) -> str:
 
 
 def line_position(close: float, white: float, yellow: float) -> str:
-    """相对白线（短期趋势）和黄线（多空线）的位置。"""
-    if min(close, white, yellow) <= 0:
+    """相对白线（短期趋势）和黄线（多空线）的位置。样本不足 114 根缺黄线时仍给出白线位置。"""
+    if close <= 0 or white <= 0:
         return ""
+    if yellow <= 0:
+        if close > white:
+            return "白线上方（缺黄线）"
+        if close < white:
+            return "白线下方（缺黄线）"
+        return "收在白线（缺黄线）"
     if close == white == yellow:
         return "收在白黄线上"
     if close == white:
@@ -1489,6 +1596,11 @@ class StockView:
     #: P2：双硬止损线与凯利/台费单股仓位上限
     dual_stop: dict = field(default_factory=dict)
     kelly_sizing: dict = field(default_factory=dict)
+    #: 年线 MA240 压制预警（贴近年线下方 3% 以内提示防遇阻/主力自救）与空头禁 B2 提醒
+    ma240: float = 0.0
+    ma240_dist_pct: float | None = None
+    ma240_pressure: str = ""
+    b2_disabled_reason: str = ""
 
 
 def analyze_view(code: str, industry: str = "", *, amv_gate_level: str = "OPEN") -> StockView:
@@ -1606,6 +1718,17 @@ def analyze_view(code: str, industry: str = "", *, amv_gate_level: str = "OPEN")
     closes = [float(r["close"]) for r in rows]
     view.boll_day = boll_position(closes)
     view.boll_week = boll_position(weekly_closes(rows))
+    if len(closes) >= 240 and view.close > 0:
+        ma240_val = sum(closes[-240:]) / 240.0
+        if ma240_val > 0:
+            view.ma240 = round(ma240_val, 3 if ma240_val < 5 else 2)
+            dist240 = round((view.close / ma240_val - 1.0) * 100.0, 2)
+            view.ma240_dist_pct = dist240
+            if -3.0 <= dist240 <= 0.5:
+                if view.yellow > 0 and view.white > 0 and view.white < view.yellow:
+                    view.ma240_pressure = f"年线压制(MA240={view.ma240:g}，白<黄谨防自救遇阻)"
+                else:
+                    view.ma240_pressure = f"贴近年线压制(MA240={view.ma240:g}，距{dist240:+.1f}%)"
 
     # 周线黄白双线与周线 B1（红利组核心依据；其余个股若周线充足也一并计算）
     w_rows = weekly_ohlcv(rows)
@@ -1720,6 +1843,14 @@ def amv_summary(series_days: int = AMV_SERIES_DAYS, through: str = "") -> dict |
         "upper_shadow_ratio": snap.get("upper_shadow_ratio", 0.0),
         "upper_shadow_pct": snap.get("upper_shadow_pct", 0.0),
         "upper_shadow_warning": snap.get("upper_shadow_warning", False),
+        "intraday_max_pct": snap.get("intraday_max_pct", 0.0),
+        "intraday_fakeout_warning": snap.get("intraday_fakeout_warning", False),
+        "macd_dif": snap.get("macd_dif"),
+        "macd_dea": snap.get("macd_dea"),
+        "macd_hist": snap.get("macd_hist"),
+        "macd_phase": snap.get("macd_phase", ""),
+        "macd_phase_code": snap.get("macd_phase_code", ""),
+        "macd_hint": snap.get("macd_hint", ""),
         "recent_fakeouts_20d": snap.get("recent_fakeouts_20d", 0),
         "gate_level": snap.get("gate_level", "WAIT"),
         "gate_hint": snap.get("gate_hint", ""),
@@ -2102,6 +2233,8 @@ def review_codes(codes: list[str], source: str = "", now: datetime | None = None
             overlay = prepare_today_overlay(overlay_codes, now)
     else:
         overlay = prepare_today_overlay(overlay_codes, now)
+    if overlay_codes and not historical and not supplied_kline_read():
+        prepare_history_prefix(overlay_codes)
     items = []
     try:
         for code in targets:
@@ -2133,6 +2266,8 @@ def review_codes(codes: list[str], source: str = "", now: datetime | None = None
     background_day = trade_date or (items[0]["view"]["as_of"] if len(items) == 1 else "")
     amv = amv_summary(through=background_day) if background_day else amv_summary()
     if amv is not None:
+        gate_level = amv.get("gate_level", "WAIT")
+        _sync_kelly_with_amv_gate([it["view"] for it in items if isinstance(it.get("view"), dict)], gate_level)
         amv = {key: value for key, value in amv.items() if key != "series"}
     out: dict = {"ok": True, "items": items, "amv": amv, "overlay_date": overlay.trade_date}
     if (
@@ -2179,9 +2314,12 @@ def collect_report(
     anchor_day = min(today, datetime.strptime(local_date, "%Y%m%d").date()) if local_date else today
     recent = (anchor_day - timedelta(days=STALE_DAYS)).strftime("%Y%m%d")
     active = [s for s in stocks if s["last_date"] >= recent]
+    from modules.sector_breadth import CSI300_ETFS
+
     behind_local = business_days_behind(local_date, today) if local_date else 0
     lagging = [s["ts_code"].split(".")[0] for s in active if behind_local >= 1 or s["last_date"] < local_date]
-    universe = list(dict.fromkeys(holdings + list(dividend) + lagging))
+    csi300_codes = [code for code, _ in CSI300_ETFS]
+    universe = list(dict.fromkeys(holdings + list(dividend) + csi300_codes + lagging))
     backfilled = today < now.date()
     if backfilled:
         overlay = (prepare_today_overlay(universe, datetime.combine(today, datetime.min.time()).replace(hour=17),
@@ -2189,6 +2327,8 @@ def collect_report(
                    if use_quotes and behind_local >= 1 else OverlayResult())
     else:
         overlay = prepare_today_overlay(universe, now) if use_quotes else OverlayResult()
+    if use_quotes and holdings:
+        prepare_history_prefix(holdings)
     data_date = max(local_date, overlay.trade_date)
 
     cache: dict[str, StockView] = {}
@@ -2311,18 +2451,11 @@ def collect_report(
 
     amv = amv_summary(through=today.strftime("%Y%m%d")) if backfilled else amv_summary()
     gate_level = (amv or {}).get("gate_level", "WAIT")
-    if gate_level != "OPEN":
-        from modules.risk_sizing import compute_kelly_position_cap
-
-        for p in picks:
-            stop_pct = abs(float((p.get("dual_stop") or {}).get("primary_stop_pct") or -7.0))
-            prev_k = p.get("kelly_sizing") or {}
-            p["kelly_sizing"] = compute_kelly_position_cap(
-                stop_loss_pct=stop_pct,
-                target_gain_pct=float(prev_k.get("target_gain_pct") or 15.0),
-                amv_gate_level=gate_level,
-                flaw_penalty=int(p.get("b1_flaw_penalty") or 0),
-            )
+    holdings_out = [_view_dict(v) for v in holding_views]
+    _sync_kelly_with_amv_gate(picks, gate_level)
+    _sync_kelly_with_amv_gate(holdings_out, gate_level)
+    if dividend_section and isinstance(dividend_section.get("b1"), list):
+        _sync_kelly_with_amv_gate(dividend_section["b1"], gate_level)
     as_of = sorted({v.as_of for v in cache.values() if v.as_of})
     report = {
         "date": f"{today:%Y-%m-%d}",
@@ -2344,7 +2477,7 @@ def collect_report(
         "csi300_thermometer": csi300_thermometer,
         "etf_penetration": etf_penetration,
         "sector_breadth": sector_breadth_out,
-        "holdings": [_view_dict(v) for v in holding_views],
+        "holdings": holdings_out,
         "blocks": block_info,
         "selection": {
             "engine": engine,
